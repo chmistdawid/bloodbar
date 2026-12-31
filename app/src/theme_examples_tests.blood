@@ -1,0 +1,52 @@
+/// Offline checks that shipped theme examples parse completely.
+namespace bloodbar
+
+priv fn theme_examples_path(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dirs = ["examples/themes", "../examples/themes", "../../examples/themes"]
+    let i: u64 = 0
+    while i < dirs.len() {
+        let candidate = "${dirs[i]}/${name}"
+        if std.sys.Fs.exists(candidate)? { return candidate }
+        i += 1
+    }
+    "examples/themes/${name}"
+}
+
+test "theme examples parse sizes and all color keys without fallback" {
+    provide { std.sys.Host } {
+        let names = ["midnight.json", "ember.json", "graphite.json", "linen.json", "glacier.json", "orchid.json"]
+        let heights: [f64; 6] = [34.0, 32.0, 28.0, 36.0, 32.0, 38.0]
+        let margins: [f64; 6] = [10.0, 6.0, 0.0, 12.0, 4.0, 12.0]
+        let font_sizes: [f64; 6] = [14.0, 14.0, 13.0, 14.0, 14.0, 14.0]
+        let sentinel = Color { r: 1.0, g: 0.0, b: 1.0, a: 1.0 }
+        let base = theme.default()
+        base.background = sentinel
+        base.popup = sentinel
+        base.border = sentinel
+        base.text = sentinel
+        base.bright = sentinel
+        base.secondary = sentinel
+        base.dim = sentinel
+        base.hover = sentinel
+        base.selected = sentinel
+        base.attention = sentinel
+        for i in 0..names.len() {
+            let path = theme_examples_path(names[i]) catch { _ => { assert false; return } }
+            let text = std.sys.Fs.read_text(path) catch { _ => { assert false; return } }
+            let parsed = config.parse(text, base, 500, "") catch { _ => { assert false; return } }
+            assert parsed.theme.height == heights[i]
+            assert parsed.theme.margin == margins[i]
+            assert parsed.theme.font_size == font_sizes[i]
+            assert parsed.theme.background != sentinel
+            assert parsed.theme.popup != sentinel
+            assert parsed.theme.border != sentinel
+            assert parsed.theme.text != sentinel
+            assert parsed.theme.bright != sentinel
+            assert parsed.theme.secondary != sentinel
+            assert parsed.theme.dim != sentinel
+            assert parsed.theme.hover != sentinel
+            assert parsed.theme.selected != sentinel
+            assert parsed.theme.attention != sentinel
+        }
+    }
+}

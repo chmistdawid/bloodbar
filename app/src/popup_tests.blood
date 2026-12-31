@@ -1,0 +1,170 @@
+/// Pure popup placement tests. No desktop or drawing calls.
+namespace bloodbar
+
+priv fn popup_near(a: f64, b: f64) -> bool {
+    std.f64.abs(a - b) < 0.001
+}
+
+test "popup calendar centers under custom clock and clamps to bar edges" {
+    let left: Option<Rect> = .Some(Rect { x: 200.0, y: 0.0, w: 100.0, h: 26.0 })
+    assert popup_near(popup_calendar_x(1000.0, 300.0, true, left), 100.0)
+    let near_left: Option<Rect> = .Some(Rect { x: 10.0, y: 0.0, w: 60.0, h: 26.0 })
+    assert popup_near(popup_calendar_x(1000.0, 300.0, true, near_left), 0.0)
+    let near_right: Option<Rect> = .Some(Rect { x: 900.0, y: 0.0, w: 100.0, h: 26.0 })
+    assert popup_near(popup_calendar_x(1000.0, 300.0, true, near_right), 700.0)
+}
+
+test "popup calendar keeps centered fallback for hidden clock and automatic layout" {
+    let none: Option<Rect> = .None
+    assert popup_near(popup_calendar_x(1000.0, 300.0, true, none), 350.0)
+    let hidden: Option<Rect> = .Some(Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+    assert popup_near(popup_calendar_x(1000.0, 300.0, true, hidden), 350.0)
+    let left: Option<Rect> = .Some(Rect { x: 200.0, y: 0.0, w: 100.0, h: 26.0 })
+    assert popup_near(popup_calendar_x(1000.0, 300.0, false, left), 350.0)
+    assert popup_near(popup_calendar_x(1000.0, 300.0, false, none), 350.0)
+}
+
+test "popup cleanup resets widget polling and calendar state" {
+    let w = widgets.init(1000i64)
+    let c = calendar.new()
+    c.open = true
+    c.hover_index = 7i64
+    c.copied_date = "2026-01-01"
+    c.feedback_until = 999i64
+    w.popup_page = "Notifications"
+    w.last_page = "Notifications"
+    w.notif_refresh_due = true
+    w.notif_next_ms = 500i64
+    w.clip_search = "foo"
+    w.clip_scroll = 2u64
+    w.clip_search_focused = false
+    w.notif_scroll = 12.0
+    w.media_dragging = true
+    w.menu_index = 3i64
+    w.hover_valid = true
+    reset_popup_panels(mut c, mut w)
+    assert !c.open && c.hover_index == -1i64
+    assert c.copied_date.is_empty() && c.feedback_until == 0i64
+    assert w.popup_page.is_empty() && w.last_page.is_empty()
+    assert !w.notif_refresh_due && w.notif_next_ms == 0i64
+    assert w.clip_search.is_empty() && w.clip_scroll == 0u64 && w.clip_search_focused
+    assert w.notif_scroll == 0.0 && !w.media_dragging && w.menu_index == 0i64 && !w.hover_valid
+    assert popup_close_needs_tray_cleanup(POPUP_TRAY)
+    assert !popup_close_needs_tray_cleanup(POPUP_CALENDAR)
+}
+
+test "platform output fallback identities and done versioning" {
+    assert output_fallback_name(7u32) == "output-7"
+    assert output_fallback_name(42u32) != output_fallback_name(7u32)
+    assert !output_fallback_name(0u32).is_empty()
+    assert output_name_or_fallback(9u32, "HDMI-A-1") == "HDMI-A-1"
+    assert output_name_or_fallback(9u32, "") == "output-9"
+    assert output_has_done(2u32)
+    assert output_has_done(4u32)
+    assert !output_has_done(1u32)
+    assert !output_has_done(0u32)
+}
+
+test "platform global versions and popup keyboard interactivity" {
+    assert global_version_ok("wl_compositor", 4u32)
+    assert !global_version_ok("wl_compositor", 3u32)
+    assert global_version_ok("wl_shm", 1u32)
+    assert !global_version_ok("wl_shm", 0u32)
+    assert global_version_ok("zwlr_layer_shell_v1", 1u32)
+    assert !global_version_ok("zwlr_layer_shell_v1", 0u32)
+    assert capped_version(9u32, 4u32) == 4u32
+    assert capped_version(2u32, 4u32) == 2u32
+    assert popup_keyboard_interactivity(4u32) == bloodbar.layer.ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND
+    assert popup_keyboard_interactivity(5u32) == bloodbar.layer.ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND
+    assert popup_keyboard_interactivity(3u32) == bloodbar.layer.ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE
+    assert popup_keyboard_interactivity(1u32) == bloodbar.layer.ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE
+}
+
+priv fn test_tray_state() -> TrayState {
+    TrayState {
+        items: Vec.new<TrayItem>(),
+        conn: 0,
+        unique_name: "",
+        watcher_owned: false,
+        watcher_has_host: false,
+        host_name: "",
+        host_owned: false,
+        next_reconnect_ms: 0,
+        menu_open: false,
+        menu_item_index: 0,
+        menu_service: "",
+        menu_path: "",
+        menu_parent: 0,
+        menu_stack: Vec.new<i32>(),
+        menu_entries: Vec.new<MenuEntry>(),
+        menu_sel: 0,
+        menu_dirty: false,
+        pending: Vec.new<PendingItem>(),
+        pending_calls: Vec.new<PendingProps>(),
+    }
+}
+
+test "tray menu signature tracks open, selection and content" {
+    let t = test_tray_state()
+    let closed = tray_signature(t)
+    t.menu_open = true
+    t.menu_path = "/menu"
+    t.menu_service = ":1.2"
+    t.menu_entries.push(MenuEntry {
+        id: 7,
+        label: "Open",
+        enabled: true,
+        visible: true,
+        separator: false,
+        toggle: 0,
+        checked: false,
+        submenu: false,
+    })
+    let opened = tray_signature(t)
+    assert opened != closed
+    let before_sel = tray_signature(t)
+    t.menu_sel = 1u64
+    assert tray_signature(t) != before_sel
+    let before_content = tray_signature(t)
+    let e = t.menu_entries[0]
+    t.menu_entries[0] = MenuEntry {
+        id: e.id,
+        label: "Close",
+        enabled: e.enabled,
+        visible: e.visible,
+        separator: e.separator,
+        toggle: e.toggle,
+        checked: e.checked,
+        submenu: e.submenu,
+    }
+    assert tray_signature(t) != before_content
+}
+
+test "tray close_menu clears popup state idempotently" {
+    let t = test_tray_state()
+    t.menu_open = true
+    t.menu_sel = 3u64
+    t.menu_parent = 5i32
+    t.menu_dirty = true
+    t.menu_service = ":1.9"
+    t.menu_path = "/menu"
+    t.menu_stack.push(1i32)
+    t.menu_entries.push(MenuEntry {
+        id: 1,
+        label: "Item",
+        enabled: true,
+        visible: true,
+        separator: false,
+        toggle: 0,
+        checked: false,
+        submenu: false,
+    })
+    tray.close_menu(mut t)
+    assert !t.menu_open && t.menu_sel == 0u64 && t.menu_parent == 0i32 && !t.menu_dirty
+    assert t.menu_service.is_empty() && t.menu_path.is_empty()
+    assert t.menu_entries.len() == 0u64 && t.menu_stack.len() == 0u64
+    t.menu_open = true
+    t.menu_sel = 2u64
+    tray.close_menu(mut t)
+    assert !t.menu_open && t.menu_sel == 0u64
+}

@@ -1,0 +1,313 @@
+/// Unix-socket IPC server and client (`bloodbar ipc call bar ...`).
+namespace bloodbar
+
+pub struct IpcServer {
+    pub path: str
+    pub fd: i32
+    pub dev: u64 = 0
+    pub ino: u64 = 0
+    pub tracked: bool = false
+}
+
+pub enum IpcCommand {
+    Calendar
+    Audio
+    Widgets { page: str }
+    Unknown
+}
+
+priv const IPC_SOCKET_MODE: u32 = 0o600
+priv const IPC_MAX_REQUEST_BYTES: u64 = 1024
+priv const IPC_MAX_REPLY_BYTES: u64 = 1024
+priv const IPC_CALL_TIMEOUT_NS: u64 = 1_500_000_000
+priv const IPC_SERVER_READ_NS: u64 = 200_000_000
+priv const IPC_SERVER_WRITE_NS: u64 = 100_000_000
+priv const IPC_CONNECT_RETRY_MS: i32 = 5
+priv const IPC_CONNECT_RETRY_LIMIT: u64 = 400
+priv const IPC_REPLY_OK: str = "ok\n"
+priv const IPC_REPLY_ERROR: str = "error: invalid request\n"
+priv const IPC_REPLY_TIMEOUT: str = "error: request timeout\n"
+priv const IPC_REPLY_TOO_LARGE: str = "error: request too large\n"
+
+priv fn ipc_remaining_ms(deadline_ns: u64) -> i32 {
+    let now = std.perf.now_ns()
+    if now >= deadline_ns { return 0 }
+    let rem = (deadline_ns - now + 999_999u64) / 1_000_000u64
+    if rem > 2_147_483_647u64 { return 2_147_483_647i32 }
+    rem.to_i32()
+}
+
+priv fn ipc_wait_fd(fd: i32, events: i16, deadline_ns: u64) -> i16 needs { std.os.Libc } {
+    loop {
+        let timeout_ms = ipc_remaining_ms(deadline_ns)
+        if timeout_ms <= 0 { return 0 }
+        let batch = std.os.poll_batch(fd, events)
+        let ready = try { std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), timeout_ms)? } catch { std.os.Errno { code } => {
+            if code == std.os.EINTR { continue }
+            return -1
+        } }
+        if ready < 0 { return -1 }
+        if ready == 0 { return 0 }
+        return batch.items[0].revents
+    }
+}
+
+priv fn ipc_sleep_ms(ms: i32) needs { std.os.Libc } {
+    if ms <= 0 { return }
+    let batch = std.os.poll_batch(-1, 0)
+    let _ = try { std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), ms)? } catch { std.os.Errno { .. } => 0 }
+}
+
+priv fn ipc_connect_bounded(path: str, deadline_ns: u64) -> Option<std.os.Fd> needs { std.os.Libc } {
+    let attempts = 0u64
+    while attempts < IPC_CONNECT_RETRY_LIMIT {
+        attempts += 1
+        let fd = try { std.os.unix_connect_nonblocking(path)? } catch { std.os.Errno { code } => {
+            if code == std.os.EINTR { continue }
+            if code == std.os.EAGAIN || code == std.os.EINPROGRESS {
+                let remaining = ipc_remaining_ms(deadline_ns)
+                if remaining <= 0 { return .None }
+                let nap_ms = if remaining < IPC_CONNECT_RETRY_MS { remaining } else { IPC_CONNECT_RETRY_MS }
+                ipc_sleep_ms(nap_ms)
+                continue
+            }
+            return .None
+        } }
+        return .Some(fd)
+    }
+    .None
+}
+
+priv fn ipc_send_bounded(fd: std.os.Fd, bytes: [u8], deadline_ns: u64) -> str needs { std.os.Libc } {
+    let offset = 0u64
+    while offset < bytes.len() {
+        let n = try { std.os.send(fd, bytes[offset..bytes.len()])? } catch { std.os.Errno { code } => {
+            if code == std.os.EAGAIN {
+                let rev = ipc_wait_fd(std.os.Fd.borrow(fd).raw_fd(), std.os.POLLOUT, deadline_ns)
+                if rev == 0 { return "error: send timeout" }
+                if rev < 0 { return "error: send failed" }
+                if (rev & (std.os.POLLERR | std.os.POLLHUP)) != 0 { return "error: send failed" }
+                continue
+            }
+            return "error: send failed"
+        } }
+        if n == 0u64 { return "error: send failed" }
+        offset += n
+    }
+    ""
+}
+
+priv fn ipc_is_owned_socket(st: std.sys.CStat, uid: u32) -> bool {
+    (std.sys.stat_mode(st) & 0o170000) == 0o140000 && std.sys.stat_uid(st) == uid
+}
+
+/// Returns true only when `path` is absent or was an owned stale socket that is now removed.
+priv fn ipc_prepare_path(path: str) -> bool needs { std.os.Libc } {
+    let .Some(uid) = std.os.current_euid() else { return false }
+    let st = std.sys.zero_stat()
+    let rc = std.os.lstat_code(path, mut st)
+    if rc == std.os.ENOENT { return true }
+    if rc != 0 { return false }
+    if !ipc_is_owned_socket(st, uid) { return false }
+    let dev = std.sys.stat_dev(st)
+    let ino = std.sys.stat_ino(st)
+    let conn = try { std.os.unix_connect_nonblocking(path)? } catch { std.os.Errno { code } => {
+        if code == std.os.ENOENT { return true }
+        if code != std.os.ECONNREFUSED { return false }
+        let again = std.sys.zero_stat()
+        let rc2 = std.os.lstat_code(path, mut again)
+        if rc2 == std.os.ENOENT { return true }
+        if rc2 != 0 { return false }
+        if !ipc_is_owned_socket(again, uid) { return false }
+        if std.sys.stat_dev(again) != dev || std.sys.stat_ino(again) != ino { return false }
+        let _ = try { std.os.Libc.unlink(path)? } catch { std.os.Errno { .. } => 0 }
+        return true
+    } }
+    std.os.close_quiet(move conn)
+    false
+}
+
+pub fn ipc.listen(path: str) -> IpcServer needs { std.os.Libc, std.sys.Stdio } {
+    if !ipc_prepare_path(path) {
+        std.sys.Stdio.eprintln("bloodbar: another instance is already listening on $path")
+        return IpcServer { path: path.clone(), fd: -1 }
+    }
+    let listener = try { std.os.unix_listen_with_mode(path, 8, IPC_SOCKET_MODE)? } catch { std.os.Errno { .. } => {
+        std.sys.Stdio.eprintln("bloodbar: cannot listen on $path")
+        return IpcServer { path: path.clone(), fd: -1 }
+    } }
+    let raw = std.os.into_raw(move listener)
+    let _ = try { std.os.fcntl_nonblocking(raw, true)?; true } catch { std.os.Errno { .. } => false }
+    let pst = std.sys.zero_stat()
+    let lrc = std.os.lstat_code(path, mut pst)
+    let tracked = lrc == 0 && (std.sys.stat_mode(pst) & 0o170000) == 0o140000
+    IpcServer {
+        path: path.clone(),
+        fd: raw,
+        dev: if tracked { std.sys.stat_dev(pst) } else { 0 },
+        ino: if tracked { std.sys.stat_ino(pst) } else { 0 },
+        tracked,
+    }
+}
+
+pub fn ipc.close(mut s: IpcServer) needs { std.os.Libc } {
+    if s.fd < 0 { return }
+    let fst = std.sys.zero_stat()
+    let fst_rc = try { std.os.Libc.fstat(s.fd, mut fst)? } catch { std.os.Errno { .. } => -1 }
+    let listener = std.os.from_raw(s.fd)
+    std.os.close_quiet(move listener)
+    s.fd = -1
+    if fst_rc != 0 || !s.tracked || s.path.is_empty() { return }
+    let pst = std.sys.zero_stat()
+    if std.os.lstat_code(s.path, mut pst) != 0 { return }
+    if (std.sys.stat_mode(pst) & 0o170000) != 0o140000 { return }
+    if std.sys.stat_dev(pst) != s.dev || std.sys.stat_ino(pst) != s.ino { return }
+    let _ = try { std.os.Libc.unlink(s.path)? } catch { std.os.Errno { .. } => 0 }
+}
+
+priv fn ipc_peer_allowed(client: std.os.Fd) -> bool needs { std.os.Libc } {
+    let .Some(uid) = std.os.current_euid() else { return false }
+    let peer = try { std.os.unix_peer(client)? } catch { std.os.Errno { .. } => return false }
+    peer.uid() == uid
+}
+
+pub fn ipc.poll(mut s: IpcServer) -> Vec<str> needs { std.os.Libc } {
+    let out: Vec<str> = []
+    if s.fd < 0 { return out }
+    let listener = std.os.from_raw(s.fd)
+    let batch = std.os.poll_batch_fd(std.os.Fd.borrow(listener), std.os.POLLIN)
+    let ready = try { std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), 0)? } catch { std.os.Errno { .. } => 0 }
+    if ready <= 0 {
+        s.fd = std.os.into_raw(move listener)
+        return out
+    }
+    let client = try { std.os.accept_nonblocking(listener)? } catch { std.os.Errno { .. } => {
+        s.fd = std.os.into_raw(move listener)
+        return out
+    } }
+    s.fd = std.os.into_raw(move listener)
+    if !ipc_peer_allowed(client) {
+        std.os.close_quiet(move client)
+        return out
+    }
+    let raw = std.os.Fd.borrow(client).raw_fd()
+    let read_deadline = std.perf.now_ns() + IPC_SERVER_READ_NS
+    let req: Vec<u8> = []
+    let buf: [u8; 256] = [0; 256]
+    let complete = false
+    let oversized = false
+    let timed_out = false
+    while !complete && !oversized {
+        let rev = ipc_wait_fd(raw, std.os.POLLIN, read_deadline)
+        if rev == 0 {
+            timed_out = true
+            break
+        }
+        if rev < 0 { break }
+        if (rev & std.os.POLLERR) != 0 { break }
+        if (rev & (std.os.POLLIN | std.os.POLLHUP)) == 0 { break }
+        let n = try { std.os.recv(client, mut buf)? } catch { std.os.Errno { code } => {
+            if code == std.os.EAGAIN { continue }
+            0u64
+        } }
+        if n == 0u64 { break }
+        let count = n
+        if req.len() + count > IPC_MAX_REQUEST_BYTES {
+            oversized = true
+            break
+        }
+        for i in 0..count {
+            req.push(buf[i])
+            if buf[i] == '\n' {
+                complete = true
+                break
+            }
+        }
+    }
+    let reply_text: str = IPC_REPLY_ERROR
+    if complete && !oversized {
+        let line = std.text.from_utf8_lossy(req.view_of()).trim().clone()
+        if ipc.parse(line) is .Unknown {
+            // Invalid command, target, or page: do not acknowledge or dispatch.
+        } else {
+            out.push(line)
+            reply_text = IPC_REPLY_OK
+        }
+    } else if oversized {
+        reply_text = IPC_REPLY_TOO_LARGE
+    } else if timed_out {
+        reply_text = IPC_REPLY_TIMEOUT
+    }
+    let reply = std.bytes.of_str(reply_text)
+    let write_deadline = std.perf.now_ns() + IPC_SERVER_WRITE_NS
+    let _ = ipc_send_bounded(client, reply.view_of(), write_deadline)
+    std.os.close_quiet(move client)
+    out
+}
+
+priv fn ipc_valid_page(page: str) -> bool {
+    page.is_empty() || page == "Hardware" || page == "Network" || page == "Media" ||
+        page == "Focus timer" || page == "Microphone" || page == "Clipboard" ||
+        page == "Notifications"
+}
+
+pub fn ipc.parse(line: str) -> IpcCommand {
+    let rest = line.trim()
+    if rest.starts_with("call bar ") {
+        rest = rest["call bar ".len()..rest.len()].trim()
+    }
+    if rest == "toggleCalendar" { return .Calendar }
+    if rest == "toggleAudio" { return .Audio }
+    if rest == "widgets" { return .Widgets { page: "" } }
+    if rest.starts_with("widgets ") {
+        let page = rest["widgets ".len()..rest.len()].trim()
+        if ipc_valid_page(page) { return .Widgets { page: page.clone() } }
+        return .Unknown
+    }
+    .Unknown
+}
+
+pub fn ipc.call(path: str, command: str) -> str needs { std.os.Libc } {
+    let deadline_ns = std.perf.now_ns() + IPC_CALL_TIMEOUT_NS
+    let connected = ipc_connect_bounded(path, deadline_ns)
+    let .Some(fd) = connected else {
+        return if ipc_remaining_ms(deadline_ns) <= 0 { "error: connect timeout" } else { "error: connect failed" }
+    }
+    defer std.os.close_quiet(move fd)
+    let line = "${command}\n"
+    let bytes = std.bytes.of_str(line)
+    let send_err = ipc_send_bounded(fd, bytes.view_of(), deadline_ns)
+    if !send_err.is_empty() { return send_err }
+    let raw = std.os.Fd.borrow(fd).raw_fd()
+    let out: Vec<u8> = []
+    let buf: [u8; 512] = [0; 512]
+    let complete = false
+    let oversized = false
+    while !complete && !oversized {
+        let rev = ipc_wait_fd(raw, std.os.POLLIN, deadline_ns)
+        if rev == 0 { return "error: reply timeout" }
+        if rev < 0 { return "error: read failed" }
+        if (rev & std.os.POLLERR) != 0 { return "error: read failed" }
+        if (rev & (std.os.POLLIN | std.os.POLLHUP)) == 0 { return "error: read failed" }
+        let n = try { std.os.recv(fd, mut buf)? } catch { std.os.Errno { code } => {
+            if code == std.os.EAGAIN { continue }
+            return "error: read failed"
+        } }
+        if n == 0u64 { break }
+        let count = n
+        let remaining = IPC_MAX_REPLY_BYTES - out.len()
+        let take = if count > remaining { remaining } else { count }
+        for i in 0..take {
+            out.push(buf[i])
+            if buf[i] == '\n' {
+                complete = true
+                break
+            }
+        }
+        if !complete && count > remaining { oversized = true }
+        if !complete && out.len() >= IPC_MAX_REPLY_BYTES { oversized = true }
+    }
+    if oversized { return "error: reply too large" }
+    if !complete { return "error: incomplete reply" }
+    std.text.from_utf8_lossy(out.view_of()).trim().clone()
+}

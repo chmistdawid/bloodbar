@@ -1,0 +1,29 @@
+/// Pure date and calendar state tests.
+namespace bloodbar
+
+test "calendar civil day math" {
+    assert calendar.day_of(1970, 1, 1) == 0i64
+    assert calendar.day_of(2024, 2, 29) - calendar.day_of(2024, 2, 28) == 1i64
+    let c = calendar.new()
+    c.view_year = 2026
+    c.view_month = 12
+    assert calendar.offset(c) == 1u8
+    assert calendar.cell_date_text(c, 0) == "2026-11-30"
+    assert calendar.cell_date_text(c, 1) == "2026-12-01"
+    assert calendar.cell_date_text(c, 41) == "2027-01-10"
+}
+
+test "calendar iso week and month navigation" {
+    assert calendar.iso_week(2026, 12, 31) == 53i64
+    assert calendar.iso_week(2024, 1, 1) == 1i64
+    assert calendar.iso_week(2020, 12, 31) == 53i64
+    let c = calendar.new()
+    c.view_year = 2026
+    c.view_month = 12
+    calendar.move_month(mut c, 1)
+    assert c.view_year == 2027 && c.view_month == 1
+    calendar.move_month(mut c, -1)
+    assert c.view_year == 2026 && c.view_month == 12
+    calendar.move_month(mut c, -12)
+    assert c.view_year == 2025 && c.view_month == 12
+}

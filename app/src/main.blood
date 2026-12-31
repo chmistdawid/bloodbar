@@ -1,0 +1,1353 @@
+/// Bloodbar event loop, Wayland surfaces, popups, IPC and live configuration.
+namespace bloodbar
+
+priv const POPUP_NONE: u32 = 0
+priv const POPUP_CALENDAR: u32 = 1
+priv const POPUP_AUDIO: u32 = 2
+priv const POPUP_WIDGETS: u32 = 3
+priv const POPUP_TRAY: u32 = 4
+
+priv struct BarSnapshot {
+    surface: u64
+    monitor: str
+    output_at: u64
+    layout: BarLayout
+}
+
+priv struct App {
+    cfg: Config
+    cal: CalendarState
+    data: SystemData
+    widgets: WidgetsState
+    tray: TrayState
+    hypr: HyprState
+    ipc: IpcServer
+    plat: Platform
+    layouts: Vec<BarSnapshot>
+    popup_kind: u32
+    popup_surface: u64
+    popup_gen: u64
+    popup_reposition: bool
+    popup_monitor: str
+    popup_anchor: Rect
+    popup_anchor_kind: u32
+    popup_anchor_index: u64
+    popup_size: Size
+    popup_output: u64
+    tooltip_surface: u64
+    tooltip_hint: str
+    tooltip_size: Size
+    tooltip_output: u64
+    hover_valid: bool
+    hover_surface: u64
+    hover_kind: u32
+    hover_index: u64
+    hover_rect: Rect
+    hover_hint: str
+    hover_since: i64
+    last_paint_ms: i64
+    last_clock_ms: i64
+    tray_sig: str
+    wait_error: i32
+    dirty: bool
+    quit: bool
+    measure: Painter
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.Unsafe, wayland.C, UiC, Xkb, TrayC } {
+        provide { wayland.Call, wayland.cursor.Requests.Live } {
+            let args = std.os.args()
+            if args.len() > 0 && args[0] == "ipc" {
+                return run_ipc_client(args)
+            }
+            if args.len() > 0 && (args[0] == "--help" || args[0] == "-h") {
+                return print_help()
+            }
+            if args.len() > 0 && args[0] == "--version" {
+                return if write_stdout("bloodbar 0.1.0\n") { 0 } else { 1 }
+            }
+            run_bar(args)
+        }
+    }
+}
+
+priv fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str(text)
+    try { std.sys.Stdio.write_out(bytes.view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn print_help() -> u8 needs { std.sys.Stdio } {
+    let msg = "bloodbar — native Blood Wayland top bar\n\nusage: bloodbar [--config PATH] [--socket PATH] [--ipc-socket PATH]\n       bloodbar ipc [--config PATH] [--path DIR] [--socket PATH] [--ipc-socket PATH] call bar <toggleCalendar|toggleAudio|widgets [page]>\n"
+    if write_stdout(msg) { 0 } else { 1 }
+}
+
+priv fn print_cli_error(detail: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bloodbar: $detail")
+    std.sys.Stdio.eprintln("usage: bloodbar [--config PATH] [--socket PATH] [--ipc-socket PATH]")
+    std.sys.Stdio.eprintln("       bloodbar ipc [--config PATH] [--path DIR] [--socket PATH] [--ipc-socket PATH] call bar <toggleCalendar|toggleAudio|widgets [page]>")
+    2
+}
+
+priv struct BarCli {
+    config_path: str
+    socket_arg: str
+    error: str
+}
+
+priv fn cli_parse_bar(args: Vec<str>) -> BarCli {
+    let config_path = ""
+    let socket_arg = ""
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--config" || arg == "--socket" || arg == "--ipc-socket" {
+            if i + 1u64 >= args.len() {
+                return BarCli { config_path, socket_arg, error: "missing argument for $arg" }
+            }
+            if arg == "--config" {
+                config_path = args[i + 1u64].clone()
+            } else {
+                socket_arg = args[i + 1u64].clone()
+            }
+            i += 2u64
+        } else if arg.starts_with("-") {
+            return BarCli { config_path, socket_arg, error: "unknown option '$arg'" }
+        } else {
+            return BarCli { config_path, socket_arg, error: "unexpected argument '$arg'" }
+        }
+    }
+    BarCli { config_path, socket_arg, error: "" }
+}
+
+priv struct IpcCli {
+    config_path: str
+    socket_arg: str
+    target: str
+    func: str
+    page: str
+    error: str
+}
+
+priv fn cli_parse_ipc(args: Vec<str>) -> IpcCli {
+    let config_path = ""
+    let socket_arg = ""
+    let target = ""
+    let func = ""
+    let page = ""
+    let i = 1u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--config" || arg == "--socket" || arg == "--ipc-socket" || arg == "--path" {
+            if i + 1u64 >= args.len() {
+                return IpcCli { config_path, socket_arg, target, func, page, error: "missing argument for $arg" }
+            }
+            let value = args[i + 1u64]
+            if arg == "--config" {
+                config_path = value.clone()
+            } else if arg == "--socket" || arg == "--ipc-socket" {
+                socket_arg = value.clone()
+            }
+            // --path DIR is accepted and ignored for quickshell ipc compatibility.
+            i += 2u64
+        } else if arg == "call" {
+            if i + 1u64 >= args.len() {
+                return IpcCli { config_path, socket_arg, target, func, page, error: "missing argument for call" }
+            }
+            target = args[i + 1u64].clone()
+            i += 2u64
+            break
+        } else if arg.starts_with("-") {
+            return IpcCli { config_path, socket_arg, target, func, page, error: "unknown option '$arg'" }
+        } else {
+            return IpcCli { config_path, socket_arg, target, func, page, error: "unexpected argument '$arg'" }
+        }
+    }
+    if i < args.len() {
+        func = args[i].clone()
+        i += 1u64
+    }
+    if i < args.len() {
+        let tail: Vec<str> = []
+        while i < args.len() {
+            tail.push(args[i].clone())
+            i += 1u64
+        }
+        page = std.text.join(tail, " ")
+    }
+    IpcCli { config_path, socket_arg, target, func, page, error: "" }
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000i64
+}
+
+priv fn run_bar(args: Vec<str>) -> u8 needs { wayland.Native, wayland.cursor.Requests, Xkb, UiC, TrayC, std.os.Libc, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Unix, std.sys.Poll } {
+    let cli = cli_parse_bar(args)
+    if !cli.error.is_empty() {
+        return print_cli_error(cli.error)
+    }
+    let config_path = cli.config_path.clone()
+    let socket_arg = cli.socket_arg.clone()
+    let resolved = config.resolve_path(config_path)
+    let cfg = config.init(resolved, socket_arg)
+    let plat = try { platform.init(cfg.theme.height, cfg.theme.margin)? } catch { std.NotFound { .. } => {
+        std.sys.Stdio.eprintln("bloodbar: no Wayland compositor with layer-shell")
+        return 1
+    } }
+    let start_ms = now_ms()
+    let initial_data = data.init(start_ms)
+    let initial_widgets = widgets.init(start_ms)
+    let _ = widgets.set_menu(mut initial_widgets, cfg.widget_menu)
+    let initial_tray = tray.init()
+    let initial_hypr = data.hypr_init(start_ms)
+    let ipc_server = ipc.listen(cfg.socket_path)
+    let measure = ui.scratch_new()
+    let app = App {
+        cfg,
+        cal: calendar.new(),
+        data: initial_data,
+        widgets: initial_widgets,
+        tray: initial_tray,
+        hypr: initial_hypr,
+        ipc: ipc_server,
+        plat,
+        layouts: [],
+        popup_kind: POPUP_NONE,
+        popup_surface: 0,
+        popup_gen: 0,
+        popup_reposition: false,
+        popup_monitor: "",
+        popup_anchor: Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+        popup_anchor_kind: HIT_NONE,
+        popup_anchor_index: 0,
+        popup_size: Size { w: 0.0, h: 0.0 },
+        popup_output: 0,
+        tooltip_surface: 0,
+        tooltip_hint: "",
+        tooltip_size: Size { w: 0.0, h: 0.0 },
+        tooltip_output: 0,
+        hover_valid: false,
+        hover_surface: 0,
+        hover_kind: HIT_NONE,
+        hover_index: 0,
+        hover_rect: Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+        hover_hint: "",
+        hover_since: 0,
+        last_paint_ms: 0,
+        last_clock_ms: 0,
+        tray_sig: "",
+        wait_error: 0,
+        dirty: true,
+        quit: false,
+        measure,
+    }
+    defer {
+        close_popup(mut app)
+        close_tooltip(mut app)
+        ui.painter_destroy(app.measure)
+        ipc.close(mut app.ipc)
+        platform.finish(mut app.plat)
+    }
+    calendar.update(mut app.cal, start_ms)
+    app.last_clock_ms = start_ms
+    loop {
+        if !app.plat.running || app.quit { break }
+        let now = now_ms()
+        // Timed ticks: config reload, clock, data, widgets, tray, Hyprland.
+        let old_socket = app.cfg.socket_path.clone()
+        let old_h = app.cfg.theme.height
+        let old_m = app.cfg.theme.margin
+        let cfg_changed = config.tick(mut app.cfg, now)
+        if cfg_changed {
+            let _ = widgets.set_menu(mut app.widgets, app.cfg.widget_menu)
+            if app.cfg.socket_path != old_socket {
+                ipc.close(mut app.ipc)
+                app.ipc = ipc.listen(app.cfg.socket_path)
+            }
+            if app.cfg.theme.height != old_h || app.cfg.theme.margin != old_m {
+                platform.configure_bars(mut app.plat, app.cfg.theme.height, app.cfg.theme.margin)
+            }
+            app.layouts.clear()
+            clear_bar_hover(mut app)
+            if app.popup_surface != 0 { app.popup_reposition = true }
+            app.dirty = true
+        }
+        if now - app.last_clock_ms >= 200 {
+            let old_short = app.cal.clock_short.clone()
+            let old_full = app.cal.clock_full.clone()
+            let old_copy = app.cal.copied_date.clone()
+            calendar.update(mut app.cal, now)
+            app.last_clock_ms = now
+            if app.cal.clock_short != old_short || app.cal.clock_full != old_full || app.cal.copied_date != old_copy {
+                app.dirty = true
+            }
+        }
+        data.tick(mut app.data, now)
+        if app.data.changed {
+            app.data.changed = false
+            app.dirty = true
+        }
+        widgets.sync_data(mut app.widgets, app.data)
+        widgets.tick(mut app.widgets, now)
+        if app.widgets.changed {
+            app.widgets.changed = false
+            app.dirty = true
+        }
+        tray.tick(mut app.tray, now)
+        let tsig = tray_signature(app.tray)
+        if tsig != app.tray_sig {
+            app.tray_sig = tsig
+            app.dirty = true
+        }
+        data.hypr_tick(mut app.hypr, now)
+        if app.hypr.changed {
+            app.hypr.changed = false
+            app.dirty = true
+        }
+
+        // IPC commands (on the focused monitor).
+        let cmds = ipc.poll(mut app.ipc)
+        if cmds.len() > 0 {
+            for ci in 0..cmds.len() {
+                let line = cmds[ci].clone()
+                handle_ipc_line(mut app, line, now)
+            }
+            app.dirty = true
+        }
+
+        // Wayland events (non-blocking; wait_events below blocks on Wayland/IPC/Hypr fds).
+        let events = platform.pump(mut app.plat, 0)
+        let actions = actions.new()
+        for ei in 0..events.len() {
+            if events.try_remove(0) is .Some(ev) {
+                handle_event(mut app, ev, now, mut actions)
+            }
+        }
+        if actions.items.len() > 0 {
+            execute_actions(mut actions)
+        }
+
+        // Popup expected size / tray menu closed check.
+        update_popup_state(mut app, now)
+
+        // Tooltip delay and placement.
+        manage_tooltip(mut app, now)
+
+        // Paint only when visible state changed (or a surface said to retry).
+        if app.dirty {
+            paint(mut app, now)
+            app.last_paint_ms = now
+        }
+        apply_popup_reposition(mut app, now)
+
+        // Idle wait: event-driven on Wayland, IPC and Hyprland; tray D-Bus is polled at <=200 ms.
+        let wait_ms = if app.dirty { 16i64 } else { 200i64 }
+        if !app.dirty && app.hover_valid && app.tooltip_surface == 0 && !app.hover_hint.is_empty() && app.hover_kind != HIT_NONE && app.hover_surface != 0 {
+            let due = app.hover_since + 500i64 - now_ms()
+            if due < wait_ms { wait_ms = if due < 10i64 { 10i64 } else { due } }
+        }
+        wait_events(mut app, wait_ms)
+    }
+    0
+}
+
+priv fn run_ipc_client(args: Vec<str>) -> u8 needs { wayland.Native, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let cli = cli_parse_ipc(args)
+    if !cli.error.is_empty() {
+        return print_cli_error(cli.error)
+    }
+    let config_path = cli.config_path.clone()
+    let socket_arg = cli.socket_arg.clone()
+    let target = cli.target.clone()
+    let func = cli.func.clone()
+    let page = cli.page.clone()
+    let valid_func = func == "toggleCalendar" || func == "toggleAudio" || func == "widgets"
+    let valid_page = if func == "widgets" {
+        page.is_empty() || page == "Hardware" || page == "Network" || page == "Media" ||
+            page == "Focus timer" || page == "Microphone" || page == "Clipboard" ||
+            page == "Notifications"
+    } else {
+        page.is_empty()
+    }
+    let resolved = config.resolve_path(config_path)
+    let cfg = config.init(resolved, socket_arg)
+    let socket = cfg.socket_path.clone()
+    if socket.is_empty() || target != "bar" || !valid_func || !valid_page {
+        return print_cli_error("invalid ipc command")
+    }
+    let command = if func == "widgets" {
+        if page.is_empty() { "call bar widgets" } else { "call bar widgets ${page}" }
+    } else {
+        "call bar ${func}"
+    }
+    let reply = ipc.call(socket, command)
+    if reply.is_empty() {
+        std.sys.Stdio.eprintln("bloodbar: cannot reach bar at $socket")
+        return 1
+    }
+    if reply != "ok" {
+        std.sys.Stdio.eprintln("bloodbar: $reply")
+        return 1
+    }
+    let rt = "${reply}\n"
+    let rb = std.bytes.of_str(rt)
+    let _ = try { std.sys.Stdio.write_out(rb.view_of())? } catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+priv fn tray_signature(t: TrayState) -> str {
+    let s = std.text.with_capacity(160u64)
+    if tray.popup_open(t) {
+        s.push("O|")
+        s.push(t.menu_service)
+        s.push("|")
+        s.push(t.menu_path)
+        s.push("|")
+        std.text.push_u64(mut s, t.menu_item_index)
+        s.push("|")
+        std.text.push_i64(mut s, t.menu_parent.to_i64())
+        s.push("|")
+        std.text.push_u64(mut s, t.menu_sel)
+        s.push("|")
+        for i in 0..t.menu_stack.len() {
+            std.text.push_i64(mut s, t.menu_stack[i].to_i64())
+            s.push(",")
+        }
+        s.push("|")
+        for i in 0..t.menu_entries.len() {
+            let e = t.menu_entries[i]
+            std.text.push_i64(mut s, e.id.to_i64())
+            s.push("|")
+            s.push(e.label)
+            s.push("|")
+            s.push(if e.enabled { "1" } else { "0" })
+            s.push(if e.visible { "1" } else { "0" })
+            s.push(if e.separator { "1" } else { "0" })
+            std.text.push_u64(mut s, e.toggle.to_u64())
+            s.push(if e.checked { "1" } else { "0" })
+            s.push(if e.submenu { "1" } else { "0" })
+            s.push(";")
+        }
+    } else {
+        s.push("C|")
+    }
+    std.text.push_u64(mut s, t.items.len())
+    s.push("|")
+    for i in 0..t.items.len() {
+        let it = t.items[i]
+        s.push(it.id)
+        s.push("|")
+        s.push(it.title)
+        s.push("|")
+        s.push(it.tooltip_title)
+        s.push("|")
+        s.push(it.icon_name)
+        s.push("|")
+        match it.status {
+            .Passive => s.push("P"),
+            .Active => s.push("A"),
+            .NeedsAttention => s.push("!"),
+        }
+        s.push(if it.only_menu { "1" } else { "0" })
+        s.push(if it.has_menu { "1" } else { "0" })
+        match it.icon {
+            .Some(img) => {
+                std.text.push_u64(mut s, img.width.to_u64())
+                s.push("x")
+                std.text.push_u64(mut s, img.height.to_u64())
+                s.push(":")
+                std.text.push_u64(mut s, std.hash.fnv1a(img.pixels.view_of()))
+            }
+            .None => s.push("-"),
+        }
+        s.push(";")
+    }
+    s
+}
+
+priv fn wait_events(mut app: App, timeout_ms: i64) needs { wayland.Native, std.Unsafe, std.os.Libc, std.sys.Stdio, std.sys.Clock } {
+    if timeout_ms <= 0 { return }
+    // Push buffered commits to the compositor before sleeping.
+    if app.plat.display.flush() < 0 { return }
+    // One fixed-size poll set: no epoll queue to reopen or leak on every wake.
+    let batch = std.os.poll_batch(-1, 0)
+    let count = 0u64
+    let wl_fd = app.plat.display.fd()
+    if wl_fd >= 0 {
+        batch.items[count].fd = wl_fd
+        batch.items[count].events = std.os.POLLIN
+        batch.items[count].revents = 0
+        count += 1u64
+    }
+    if app.ipc.fd >= 0 {
+        batch.items[count].fd = app.ipc.fd
+        batch.items[count].events = std.os.POLLIN
+        batch.items[count].revents = 0
+        count += 1u64
+    }
+    let hfd = data.hypr_event_fd(app.hypr)
+    if hfd >= 0 {
+        batch.items[count].fd = hfd
+        batch.items[count].events = std.os.POLLIN
+        batch.items[count].revents = 0
+        count += 1u64
+    }
+    let ms = if timeout_ms > 2_147_483_647i64 { 2_147_483_647i64 } else { timeout_ms }
+    let deadline_ns = std.perf.now_ns() + ms.to_u64() * 1_000_000u64
+    loop {
+        let now_ns = std.perf.now_ns()
+        if now_ns >= deadline_ns {
+            app.wait_error = 0
+            return
+        }
+        let remaining_ns = deadline_ns - now_ns
+        let remaining_ms_u = (remaining_ns + 999_999u64) / 1_000_000u64
+        let remaining_ms = if remaining_ms_u > 2_147_483_647u64 { 2_147_483_647i32 } else { remaining_ms_u.to_i32() }
+        let ready = try { std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(count), remaining_ms)? } catch { std.os.Errno { code } => {
+            if code == std.os.EINTR { continue }
+            if app.wait_error != code {
+                app.wait_error = code
+                std.sys.Stdio.eprintln("bloodbar: event poll failed (errno $code)")
+            }
+            let fallback_ms = if ms > 1000i64 { 1000i64 } else { ms }
+            std.time.sleep(std.time.millis(fallback_ms))
+            return
+        } }
+        let _ = ready
+        app.wait_error = 0
+        return
+    }
+}
+
+priv fn focused_monitor_name(app: App) -> str {
+    for i in 0..app.hypr.monitors.len() {
+        if app.hypr.monitors[i].focused { return app.hypr.monitors[i].name.clone() }
+    }
+    for i in 0..app.plat.monitors.len() {
+        if !app.plat.monitors[i].name.is_empty() { return app.plat.monitors[i].name.clone() }
+    }
+    ""
+}
+
+priv fn find_layout(app: App, surface: u64) -> i64 {
+    for i in 0..app.layouts.len() {
+        if app.layouts[i].surface == surface { return i.to_i64() }
+    }
+    -1
+}
+
+priv fn monitor_for_bar(app: App, surface: u64) -> str {
+    for i in 0..app.plat.monitors.len() {
+        if app.plat.monitors[i].bar_surface == surface { return app.plat.monitors[i].name.clone() }
+    }
+    ""
+}
+
+priv fn monitor_output_at(app: App, monitor_name: str) -> u64 {
+    for i in 0..app.plat.monitors.len() {
+        if app.plat.monitors[i].name == monitor_name { return app.plat.monitors[i].output.proxy.at }
+    }
+    0
+}
+
+priv fn monitor_bar_surface(app: App, monitor_name: str) -> u64 {
+    for i in 0..app.plat.monitors.len() {
+        if app.plat.monitors[i].name == monitor_name { return app.plat.monitors[i].bar_surface }
+    }
+    0
+}
+
+priv fn popup_expected_size(app: App) -> Size {
+    match app.popup_kind {
+        POPUP_CALENDAR => calendar.size(),
+        POPUP_AUDIO => data.audio_popup_size(app.data),
+        POPUP_WIDGETS => Size { w: 350.0, h: widgets.popup_height(app.widgets, app.data, app.widgets.popup_page) },
+        POPUP_TRAY => tray.popup_size(app.tray),
+        _ => Size { w: 0.0, h: 0.0 },
+    }
+}
+
+priv fn destroy_popup_surface(mut app: App) needs { wayland.Native, UiC } {
+    if app.popup_surface != 0 {
+        platform.destroy_popup(mut app.plat)
+    }
+    app.popup_surface = 0
+    app.popup_gen = 0
+}
+
+priv fn reset_popup_panels(mut cal: CalendarState, mut w: WidgetsState) {
+    calendar.close(mut cal)
+    cal.copied_date = ""
+    cal.feedback_until = 0
+    w.popup_page = ""
+    w.last_page = ""
+    w.clip_search = ""
+    w.clip_scroll = 0u64
+    w.clip_search_focused = true
+    w.notif_scroll = 0.0
+    w.notif_refresh_due = false
+    w.notif_next_ms = 0i64
+    w.media_dragging = false
+    w.menu_index = 0i64
+    w.hover_valid = false
+}
+
+priv fn popup_close_needs_tray_cleanup(kind: u32) -> bool {
+    kind == POPUP_TRAY
+}
+
+priv fn reset_popup_state(mut app: App, close_tray: bool) needs { std.sys.Process } {
+    app.popup_kind = POPUP_NONE
+    app.popup_reposition = false
+    app.popup_monitor = ""
+    app.popup_anchor = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    app.popup_anchor_kind = HIT_NONE
+    app.popup_anchor_index = 0
+    app.popup_size = Size { w: 0.0, h: 0.0 }
+    app.popup_output = 0
+    reset_popup_panels(mut app.cal, mut app.widgets)
+    data.close_audio_popup(mut app.data)
+    if close_tray {
+        tray.close_menu(mut app.tray)
+    }
+}
+
+priv fn close_popup(mut app: App) needs { wayland.Native, UiC, std.sys.Process } {
+    let was_tray = popup_close_needs_tray_cleanup(app.popup_kind)
+    destroy_popup_surface(mut app)
+    reset_popup_state(mut app, was_tray)
+}
+
+priv fn close_tooltip(mut app: App) needs { wayland.Native, UiC } {
+    if app.tooltip_surface != 0 {
+        platform.destroy_tooltip(mut app.plat)
+    }
+    app.tooltip_surface = 0
+    app.tooltip_hint = ""
+    app.tooltip_size = Size { w: 0.0, h: 0.0 }
+    app.tooltip_output = 0
+}
+
+priv fn clear_bar_hover(mut app: App) needs { wayland.Native, UiC } {
+    app.hover_valid = false
+    app.hover_surface = 0
+    app.hover_kind = HIT_NONE
+    app.hover_index = 0
+    app.hover_hint = ""
+    app.hover_rect = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    app.hover_since = 0
+    if app.tooltip_surface != 0 { close_tooltip(mut app) }
+}
+
+priv fn resolve_popup_anchor(app: App, monitor: str, anchor_kind: u32, anchor_index: u64, fallback: Rect) -> Rect {
+    let bar_surface = monitor_bar_surface(app, monitor)
+    if bar_surface != 0 {
+        let li = find_layout(app, bar_surface)
+        if li >= 0 {
+            if anchor_kind != HIT_NONE {
+                let found = if anchor_kind == HIT_TRAY {
+                    layout.find_index(app.layouts[li.to_u64()].layout, anchor_kind, anchor_index)
+                } else {
+                    layout.find(app.layouts[li.to_u64()].layout, anchor_kind)
+                }
+                if found is .Some(r) { return r }
+            }
+            return Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        }
+    }
+    fallback
+}
+
+priv fn popup_calendar_x(bar_w: f64, popup_w: f64, custom: bool, clock: Option<Rect>) -> f64 {
+    if custom {
+        if clock is .Some(c) {
+            if c.w > 0.0 && c.h > 0.0 {
+                let max_x = bar_w - popup_w
+                let hi = if max_x > 0.0 { max_x } else { 0.0 }
+                return std.f64.clamp(c.x + c.w / 2.0 - popup_w / 2.0, 0.0, hi)
+            }
+        }
+    }
+    (bar_w - popup_w) / 2.0
+}
+
+priv fn create_popup_surface(mut app: App, kind: u32, page: str, monitor: str, anchor: Rect, now: i64) -> bool needs { wayland.Native, UiC } {
+    let output_at = monitor_output_at(app, monitor)
+    if output_at == 0 { return false }
+    let bar_surface = monitor_bar_surface(app, monitor)
+    let bar_sz = platform.surface_size(app.plat, bar_surface)
+    let out_sz = platform.output_size(app.plat, output_at)
+    let theme = app.cfg.theme
+    let margin = theme.margin
+    let top = theme.height
+    let size: Size = if kind == POPUP_CALENDAR {
+        calendar.size()
+    } else if kind == POPUP_AUDIO {
+        data.audio_popup_size(app.data)
+    } else if kind == POPUP_WIDGETS {
+        Size { w: 350.0, h: widgets.popup_height(app.widgets, app.data, page) }
+    } else if kind == POPUP_TRAY {
+        tray.popup_size(app.tray)
+    } else {
+        return false
+    }
+    let w = size.w
+    let h = size.h
+    let bar_w = if bar_sz.w > 0.0 { bar_sz.w } else if out_sz.w > 0.0 { out_sz.w - margin * 2.0 } else { 800.0 }
+    let custom = app.cfg.layout is .Some(_)
+    let resolved = resolve_popup_anchor(app, monitor, app.popup_anchor_kind, app.popup_anchor_index, anchor)
+    let has_anchor = resolved.w > 0.0 || resolved.h > 0.0
+    let anchor_for_y = if custom { resolved } else { anchor }
+    let calendar_clock: Option<Rect> = if custom && has_anchor { .Some(resolved) } else { .None }
+    let x_local = if kind == POPUP_CALENDAR {
+        popup_calendar_x(bar_w, w, custom, calendar_clock)
+    } else if custom {
+        if kind == POPUP_TRAY {
+            if has_anchor { resolved.x } else { if bar_w - w > 0.0 { bar_w - w } else { 0.0 } }
+        } else if has_anchor {
+            let v = resolved.x + resolved.w - w
+            if v < 0.0 { 0.0 } else { v }
+        } else {
+            if bar_w - w > 0.0 { bar_w - w } else { 0.0 }
+        }
+    } else if kind == POPUP_WIDGETS {
+        if bar_w - w > 0.0 { bar_w - w } else { 0.0 }
+    } else if kind == POPUP_AUDIO {
+        let v = bar_w - w
+        let li = find_layout(app, bar_surface)
+        if li >= 0 {
+            if layout.find(app.layouts[li.to_u64()].layout, HIT_AUDIO) is .Some(r) {
+                v = r.x + r.w - w
+            }
+        }
+        if v < 0.0 { 0.0 } else { v }
+    } else {
+        anchor.x
+    }
+    let y_screen = if kind == POPUP_TRAY && (has_anchor || !custom) {
+        margin + anchor_for_y.y + anchor_for_y.h + 8.0
+    } else {
+        margin + top + 8.0
+    }
+    let x_screen = margin + x_local
+    let max_x = out_sz.w - margin - w
+    let final_x = if x_screen < margin {
+        margin
+    } else if out_sz.w > 0.0 && x_screen > max_x {
+        if max_x >= margin { max_x } else { margin }
+    } else {
+        x_screen
+    }
+    let max_y = out_sz.h - margin - h
+    let final_y = if y_screen < margin {
+        margin
+    } else if out_sz.h > 0.0 && y_screen > max_y {
+        if max_y >= margin { max_y } else { margin }
+    } else {
+        y_screen
+    }
+    let at = platform.create_popup(mut app.plat, output_at, final_x, final_y, w, h)
+    if at == 0 { return false }
+    app.popup_surface = at
+    app.popup_gen = platform.surface_gen(app.plat, at)
+    app.popup_size = size
+    app.popup_output = output_at
+    app.popup_monitor = monitor.clone()
+    app.popup_anchor = anchor
+    app.dirty = true
+    true
+}
+
+priv fn open_popup(mut app: App, kind: u32, page: str, monitor: str, anchor: Rect, anchor_kind: u32, anchor_index: u64, now: i64) needs { wayland.Native, UiC, std.sys.Process } {
+    if app.popup_surface != 0 || app.popup_kind != POPUP_NONE {
+        close_popup(mut app)
+    }
+    close_tooltip(mut app)
+    app.popup_kind = kind
+    app.popup_anchor = anchor
+    app.popup_anchor_kind = anchor_kind
+    app.popup_anchor_index = anchor_index
+    if kind == POPUP_CALENDAR {
+        calendar.open_today(mut app.cal)
+    } else if kind == POPUP_WIDGETS {
+        app.widgets.popup_page = page.clone()
+        app.widgets.last_page = page.clone()
+        app.widgets.clip_search = ""
+        app.widgets.clip_scroll = 0u64
+        app.widgets.clip_search_focused = true
+        app.widgets.notif_scroll = 0.0
+        app.widgets.media_dragging = false
+        app.widgets.menu_index = 0i64
+        app.widgets.hover_valid = false
+        if page == "Notifications" { app.widgets.notif_refresh_due = true }
+    } else if kind == POPUP_TRAY {
+        // tray.click() already opened the menu.
+    }
+    let ok = create_popup_surface(mut app, kind, page, monitor, anchor, now)
+    if !ok {
+        close_popup(mut app)
+    } else if app.cfg.layout is .Some(_) {
+        let bar_surface = monitor_bar_surface(app, monitor)
+        if bar_surface == 0 || find_layout(app, bar_surface) < 0 {
+            app.popup_reposition = true
+        }
+    }
+}
+
+priv fn toggle_popup(mut app: App, kind: u32, page: str, monitor: str, anchor: Rect, anchor_kind: u32, anchor_index: u64, now: i64) needs { wayland.Native, UiC, std.sys.Process } {
+    let same = app.popup_kind == kind && (kind != POPUP_WIDGETS || app.widgets.popup_page == page)
+    if same {
+        close_popup(mut app)
+    } else {
+        open_popup(mut app, kind, page, monitor, anchor, anchor_kind, anchor_index, now)
+    }
+}
+
+priv fn update_popup_state(mut app: App, now: i64) needs { wayland.Native, UiC, std.sys.Process } {
+    if app.popup_reposition { return }
+    if app.popup_kind == POPUP_NONE || app.popup_surface == 0 { return }
+    if app.popup_kind == POPUP_TRAY && !tray.popup_open(app.tray) {
+        close_popup(mut app)
+        app.dirty = true
+        return
+    }
+    let expected = popup_expected_size(app)
+    if expected.w <= 0.0 || expected.h <= 0.0 { return }
+    let dw = expected.w - app.popup_size.w
+    let dh = expected.h - app.popup_size.h
+    if (dw > 0.5 || dw < -0.5 || dh > 0.5 || dh < -0.5) {
+        destroy_popup_surface(mut app)
+        let k = app.popup_kind
+        let pg = app.widgets.popup_page.clone()
+        let mn = app.popup_monitor.clone()
+        let anch = app.popup_anchor
+        let ok = create_popup_surface(mut app, k, pg, mn, anch, now)
+        if !ok { close_popup(mut app) }
+        app.dirty = true
+    }
+}
+
+priv fn apply_popup_reposition(mut app: App, now: i64) needs { wayland.Native, UiC, std.sys.Process } {
+    if !app.popup_reposition { return }
+    if app.popup_surface == 0 || app.popup_kind == POPUP_NONE {
+        app.popup_reposition = false
+        return
+    }
+    if app.popup_kind == POPUP_TRAY && !tray.popup_open(app.tray) {
+        close_popup(mut app)
+        app.dirty = true
+        return
+    }
+    let mon = app.popup_monitor.clone()
+    let bar_surface = monitor_bar_surface(app, mon)
+    if bar_surface == 0 || find_layout(app, bar_surface) < 0 { return }
+    app.popup_reposition = false
+    destroy_popup_surface(mut app)
+    let k = app.popup_kind
+    let pg = app.widgets.popup_page.clone()
+    let anch = app.popup_anchor
+    let ok = create_popup_surface(mut app, k, pg, mon, anch, now)
+    if !ok { close_popup(mut app) }
+    app.dirty = true
+}
+
+priv fn manage_tooltip(mut app: App, now: i64) needs { wayland.Native, UiC } {
+    let show = app.hover_valid && !app.hover_hint.is_empty() && app.hover_kind != HIT_NONE && app.hover_surface != 0
+    if !show {
+        if app.tooltip_surface != 0 { close_tooltip(mut app); app.dirty = true }
+        return
+    }
+    if app.tooltip_surface != 0 && app.tooltip_hint != app.hover_hint {
+        close_tooltip(mut app)
+        app.hover_since = now
+        app.dirty = true
+        return
+    }
+    if app.tooltip_surface == 0 && now - app.hover_since >= 500 {
+        let theme = app.cfg.theme
+        let sz = layout.tooltip_size(app.measure, theme, app.hover_hint)
+        if sz.w <= 0.0 || sz.h <= 0.0 { return }
+        let out_at = platform.output_at_for_surface(app.plat, app.hover_surface)
+        if out_at == 0 { return }
+        let out_sz = platform.output_size(app.plat, out_at)
+        let margin = theme.margin
+        let x = margin + app.hover_rect.x
+        let y = margin + app.hover_rect.y + app.hover_rect.h + 8.0
+        let max_x = out_sz.w - margin - sz.w
+        let final_x = if x < margin {
+            margin
+        } else if out_sz.w > 0.0 && x > max_x {
+            if max_x >= margin { max_x } else { margin }
+        } else {
+            x
+        }
+        let max_y = out_sz.h - margin - sz.h
+        let final_y = if y < margin {
+            margin
+        } else if out_sz.h > 0.0 && y > max_y {
+            if max_y >= margin { max_y } else { margin }
+        } else {
+            y
+        }
+        let at = platform.create_tooltip(mut app.plat, out_at, final_x, final_y, sz.w, sz.h)
+        if at != 0 {
+            app.tooltip_surface = at
+            app.tooltip_hint = app.hover_hint.clone()
+            app.tooltip_size = sz
+            app.tooltip_output = out_at
+            app.dirty = true
+        }
+    }
+}
+
+priv fn popup_dispatch(mut app: App, ev: Event, now: i64, mut actions: Actions) -> bool needs { UiC, TrayC, std.sys.Process } {
+    match app.popup_kind {
+        POPUP_CALENDAR => calendar.event(mut app.cal, ev, app.cfg.theme, now, mut actions),
+        POPUP_AUDIO => data.audio_popup_event(mut app.data, ev, app.popup_size, mut actions),
+        POPUP_WIDGETS => {
+            let page = app.widgets.popup_page.clone()
+            let rect = Rect { x: 0.0, y: 0.0, w: app.popup_size.w, h: app.popup_size.h }
+            widgets.popup_event(mut app.widgets, app.data, page, ev, rect, mut actions)
+        },
+        POPUP_TRAY => tray.popup_event(mut app.tray, ev, app.popup_size, mut actions),
+        _ => false,
+    }
+}
+
+priv fn handle_event(mut app: App, event: PlatformEvent, now: i64, mut actions: Actions) needs { wayland.Native, Xkb, UiC, TrayC, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.os.Libc } {
+    match event {
+        .Pointer { surface, kind, x, y, button, delta } => {
+            if app.popup_surface != 0 && surface == app.popup_surface {
+                let ev = Event { kind, x, y, button, delta, key: 0, modifiers: 0, text: "" }
+                let close = popup_dispatch(mut app, ev, now, mut actions)
+                if close { close_popup(mut app) }
+                app.dirty = true
+                return
+            }
+            let mon = monitor_for_bar(app, surface)
+            if !mon.is_empty() {
+                if kind is .Move {
+                    let li = find_layout(app, surface)
+                    if li >= 0 {
+                        let hit = layout.hit(app.layouts[li.to_u64()].layout, x, y)
+                        let new_kind = if hit is .Some(h) { h.kind } else { HIT_NONE }
+                        let new_index = if hit is .Some(h) { h.index } else { 0 }
+                        let new_rect = if hit is .Some(h) { h.rect } else { Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+                        let new_hint = if hit is .Some(h) {
+                            if h.kind == HIT_TITLE { app.layouts[li.to_u64()].layout.title_text.clone() } else { layout.find_hint(app.layouts[li.to_u64()].layout, h.kind, h.index) }
+                        } else { "" }
+                        let changed = !app.hover_valid || app.hover_surface != surface || app.hover_kind != new_kind || app.hover_index != new_index || app.hover_hint != new_hint
+                        if changed {
+                            app.hover_valid = new_kind != HIT_NONE
+                            app.hover_surface = surface
+                            app.hover_kind = new_kind
+                            app.hover_index = new_index
+                            app.hover_rect = new_rect
+                            app.hover_hint = new_hint
+                            app.hover_since = now
+                            if app.tooltip_surface != 0 { close_tooltip(mut app) }
+                            app.dirty = true
+                        } else {
+                            // same target: update coordinates
+                            app.hover_rect = new_rect
+                            app.hover_surface = surface
+                        }
+                    }
+                    return
+                }
+                if kind is .Leave {
+                    if app.hover_valid || app.tooltip_surface != 0 {
+                        app.hover_valid = false
+                        app.hover_kind = HIT_NONE
+                        app.hover_hint = ""
+                        if app.tooltip_surface != 0 { close_tooltip(mut app) }
+                        app.dirty = true
+                    }
+                    return
+                }
+                if kind is .Release { return }
+                if kind is .Scroll {
+                    let li = find_layout(app, surface)
+                    if li >= 0 {
+                        let hit = layout.hit(app.layouts[li.to_u64()].layout, x, y)
+                        if hit is .Some(h) {
+                            if h.kind == HIT_AUDIO {
+                                let steps: i32 = if delta > 0.0 { 1 } else { -1 }
+                                data.step_volume(mut app.data, steps)
+                                app.dirty = true
+                            } else if h.kind == HIT_TRAY {
+                                tray.scroll(mut app.tray, h.index, delta)
+                                app.dirty = true
+                            }
+                        }
+                    }
+                    return
+                }
+                if kind is .Press {
+                    let li = find_layout(app, surface)
+                    if li >= 0 {
+                        let hit = layout.hit(app.layouts[li.to_u64()].layout, x, y)
+                        if hit is .Some(h) {
+                            handle_bar_click(mut app, mon, h, button, now, mut actions)
+                        }
+                    }
+                    return
+                }
+            }
+        },
+        .Key { surface, key, mods, text } => {
+            if app.popup_surface != 0 && surface == app.popup_surface {
+                let special = key == 0xff1b || key == 0xff0d || key == 0xff08 || key == 0xffff || key == 0xff51 || key == 0xff53 || key == 0xff52 || key == 0xff54 || key == 0xff50 || key == 0xff57 || key == 0xff09
+                let text_ok = !special && (mods & 14u32) == 0 && !text.is_empty()
+                let ev = Event {
+                    kind: if text_ok { .Text } else { .Key },
+                    x: 0.0, y: 0.0, button: 0, delta: 0.0,
+                    key, modifiers: mods, text: if text_ok { text.clone() } else { "" },
+                }
+                let close = popup_dispatch(mut app, ev, now, mut actions)
+                if close { close_popup(mut app) }
+                app.dirty = true
+            }
+        },
+        .KeyboardEnter { surface } => {
+            let _ = surface
+        },
+        .KeyboardLeave { surface, gen } => {
+            if app.popup_surface != 0 && surface == app.popup_surface && gen == app.popup_gen {
+                close_popup(mut app)
+                app.dirty = true
+            }
+        },
+        .Configured { surface } => {
+            let cfg_mon = monitor_for_bar(app, surface)
+            if !cfg_mon.is_empty() {
+                app.layouts.clear()
+                clear_bar_hover(mut app)
+                if app.popup_surface != 0 { app.popup_reposition = true }
+            }
+            app.dirty = true
+        },
+        .Closed { surface } => {
+            let li = find_layout(app, surface)
+            let closed_mon = if li >= 0 { app.layouts[li.to_u64()].monitor.clone() } else { "" }
+            if li >= 0 { let _ = app.layouts.try_remove(li.to_u64()) }
+            if app.hover_valid && app.hover_surface == surface {
+                clear_bar_hover(mut app)
+            }
+            if app.tooltip_surface != 0 && surface == app.tooltip_surface {
+                close_tooltip(mut app)
+            }
+            if app.popup_surface != 0 && surface == app.popup_surface {
+                close_popup(mut app)
+            } else if !closed_mon.is_empty() && app.popup_surface != 0 && app.popup_monitor == closed_mon {
+                close_popup(mut app)
+            }
+            app.dirty = true
+        },
+        .OutputsChanged => {
+            app.dirty = true
+        },
+    }
+}
+
+priv fn terminal_program() -> str needs { std.sys.Env } {
+    let configured = std.sys.Env.var("TERMINAL") ?? ""
+    if configured.is_empty() { "ghostty" } else { configured }
+}
+
+priv fn terminal_exec(mut acts: Actions, move args: Vec<str>) needs { std.sys.Env } {
+    let program = terminal_program()
+    actions.exec(mut acts, program, move args)
+}
+
+priv fn handle_bar_click(mut app: App, mon: str, hit: HitResult, button: u32, now: i64, mut acts: Actions) needs { wayland.Native, UiC, TrayC, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix } {
+    if hit.kind == HIT_WORKSPACE {
+        data.hypr_activate_workspace(mut app.hypr, hit.index.to_i64())
+        app.dirty = true
+        return
+    }
+    if hit.kind == HIT_CLOCK {
+        if button == 3 {
+            let args: Vec<str> = []
+            args.push("-e")
+            args.push("sh")
+            args.push("-c")
+            args.push("cal -y; read -r _")
+            terminal_exec(mut acts, move args)
+        } else {
+            toggle_popup(mut app, POPUP_CALENDAR, "", mon, hit.rect, hit.kind, hit.index, now)
+        }
+        app.dirty = true
+        return
+    }
+    if hit.kind == HIT_CPU || hit.kind == HIT_MEM {
+        if button == 3 {
+            toggle_popup(mut app, POPUP_WIDGETS, "Hardware", mon, hit.rect, hit.kind, hit.index, now)
+        } else {
+            let args: Vec<str> = []
+            args.push("-e")
+            args.push("htop")
+            terminal_exec(mut acts, move args)
+        }
+        app.dirty = true
+        return
+    }
+    if hit.kind == HIT_DISK {
+        let args: Vec<str> = []
+        args.push("-e")
+        args.push("sh")
+        args.push("-c")
+        args.push("df -h /; read -r _")
+        terminal_exec(mut acts, move args)
+        app.dirty = true
+        return
+    }
+    if hit.kind == HIT_SUMMARY {
+        if button == 3 {
+            toggle_popup(mut app, POPUP_WIDGETS, "Hardware", mon, hit.rect, hit.kind, hit.index, now)
+        } else {
+            let args: Vec<str> = []
+            args.push("-e")
+            args.push("htop")
+            terminal_exec(mut acts, move args)
+        }
+        app.dirty = true
+        return
+    }
+    if hit.kind == HIT_TIMER {
+        toggle_popup(mut app, POPUP_WIDGETS, "Focus timer", mon, hit.rect, hit.kind, hit.index, now)
+        app.dirty = true
+        return
+    }
+    if hit.kind == HIT_MEDIA {
+        if button == 3 {
+            if app.widgets.player is .Some(pl) {
+                if pl.can_toggle_playing {
+                    let args = widgets.player_action_args(pl.instance, "play-pause")
+                    actions.exec(mut acts, "playerctl", args)
+                }
+            }
+        } else {
+            toggle_popup(mut app, POPUP_WIDGETS, "Media", mon, hit.rect, hit.kind, hit.index, now)
+        }
+        app.dirty = true
+        return
+    }
+    if hit.kind == HIT_MIC {
+        if button == 3 {
+            toggle_popup(mut app, POPUP_WIDGETS, "Microphone", mon, hit.rect, hit.kind, hit.index, now)
+        } else if app.data.audio.mic_available {
+            data.toggle_mic_mute(mut app.data)
+            widgets.sync_data(mut app.widgets, app.data)
+        }
+        app.dirty = true
+        return
+    }
+    if hit.kind == HIT_WIDGETS {
+        toggle_popup(mut app, POPUP_WIDGETS, "", mon, hit.rect, hit.kind, hit.index, now)
+        app.dirty = true
+        return
+    }
+    if hit.kind == HIT_AUDIO {
+        if button == 3 {
+            toggle_popup(mut app, POPUP_AUDIO, "", mon, hit.rect, hit.kind, hit.index, now)
+        } else if app.data.audio.available {
+            data.toggle_mute(mut app.data)
+        }
+        app.dirty = true
+        return
+    }
+    if hit.kind == HIT_NET {
+        if button == 3 {
+            toggle_popup(mut app, POPUP_WIDGETS, "Network", mon, hit.rect, hit.kind, hit.index, now)
+        } else {
+            actions.exec(mut acts, "nm-connection-editor", Vec.new<str>())
+        }
+        app.dirty = true
+        return
+    }
+    if hit.kind == HIT_TRAY {
+        if app.popup_kind != POPUP_TRAY {
+            if app.popup_surface != 0 || app.popup_kind != POPUP_NONE { close_popup(mut app) }
+        }
+        let opened = tray.click(mut app.tray, hit.index, button, mut acts)
+        if opened {
+            // Replace the old surface without clearing the tray menu just opened.
+            destroy_popup_surface(mut app)
+            app.popup_reposition = false
+            app.popup_kind = POPUP_TRAY
+            app.popup_anchor = hit.rect
+            app.popup_anchor_kind = HIT_TRAY
+            app.popup_anchor_index = hit.index
+            let ok = create_popup_surface(mut app, POPUP_TRAY, "", mon, hit.rect, now)
+            if !ok { close_popup(mut app) }
+        } else if app.popup_kind == POPUP_TRAY && !tray.popup_open(app.tray) {
+            close_popup(mut app)
+        }
+        app.dirty = true
+        return
+    }
+    if hit.kind == HIT_TITLE {
+        // no click action
+    }
+}
+
+priv fn handle_ipc_line(mut app: App, line: str, now: i64) needs { wayland.Native, UiC, std.sys.Process } {
+    let cmd = ipc.parse(line)
+    let mon = focused_monitor_name(app)
+    if mon.is_empty() { return }
+    let rect = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    match cmd {
+        .Calendar => toggle_popup(mut app, POPUP_CALENDAR, "", mon, rect, HIT_CLOCK, 0, now),
+        .Audio => toggle_popup(mut app, POPUP_AUDIO, "", mon, rect, HIT_AUDIO, 0, now),
+        .Widgets { page } => toggle_popup(mut app, POPUP_WIDGETS, page, mon, rect, HIT_WIDGETS, 0, now),
+        .Unknown => {},
+    }
+}
+
+priv fn execute_actions(mut actions: Actions) needs { std.sys.Process } {
+    while actions.items.len() > 0 {
+        if actions.items.try_remove(0) is .Some(a) {
+            match a.kind {
+                .Exec => {
+                    let argv: Vec<str> = []
+                    argv.push(a.program.clone())
+                    for i in 0..a.args.len() { argv.push(a.args[i].clone()) }
+                    spawn_detached(argv)
+                },
+                .Notify => {
+                    let argv: Vec<str> = []
+                    argv.push("notify-send")
+                    argv.push(a.title.clone())
+                    argv.push(a.body.clone())
+                    spawn_detached(argv)
+                },
+                .CopyText => {
+                    copy_to_clipboard(a.text)
+                },
+            }
+        }
+    }
+}
+
+priv fn spawn_detached(argv: Vec<str>) needs { std.sys.Process } {
+    if argv.len() == 0 { return }
+    let cmd = std.sys.argv_command(argv)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: true,
+    }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { std.sys.IoError { .. } => return }
+    match child.detach() {
+        .Ok(_) => {},
+        .Err(e) => {
+            let std.sys.IoDetachError { child, .. } = move e
+            child.abort()
+        },
+    }
+}
+
+priv fn copy_to_clipboard(text: str) needs { std.sys.Process } {
+    let argv: Vec<str> = []
+    argv.push("wl-copy")
+    let cmd = std.sys.argv_command(argv)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: true,
+    }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { std.sys.IoError { .. } => return }
+    let bytes = std.bytes.of_str(text)
+    let _write_ok = try { child.write_all(bytes.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    child.close_stdin()
+    match child.detach() {
+        .Ok(_) => {},
+        .Err(e) => {
+            let std.sys.IoDetachError { child, .. } = move e
+            child.abort()
+        },
+    }
+}
+
+priv fn paint(mut app: App, now: i64) needs { wayland.Native, Xkb, UiC, TrayC, std.os.Libc } {
+    app.dirty = false
+    let theme = app.cfg.theme
+    for mi in 0..app.plat.monitors.len() {
+        let surface = app.plat.monitors[mi].bar_surface
+        if surface == 0 || !platform.surface_ready(app.plat, surface) { continue }
+        let painter_opt = platform.begin_frame(mut app.plat, surface)
+        if painter_opt is .Some(p) {
+            let sz = platform.surface_size(app.plat, surface)
+            let mon = app.plat.monitors[mi].name.clone()
+            let ws = data.hypr_workspaces_for_monitor(app.hypr, mon)
+            let title = data.hypr_title_for_monitor(app.hypr, mon)
+            let focused = focused_monitor_name(app)
+            let cal_open = app.popup_kind == POPUP_CALENDAR && app.popup_monitor == mon
+            let aud_open = app.popup_kind == POPUP_AUDIO && app.popup_monitor == mon
+            let wid_open = app.popup_kind == POPUP_WIDGETS && app.popup_monitor == mon
+            let hk = if app.hover_valid && app.hover_surface == surface { app.hover_kind } else { HIT_NONE }
+            let hi = if hk != HIT_NONE { app.hover_index } else { 0 }
+            let hr = app.hover_rect
+            let l = layout.build(p, theme, sz.w, sz.h, app.data, app.widgets, app.tray, ws, focused, title, app.cal, cal_open, aud_open, wid_open, app.cfg.layout)
+            ui.clear(p, sz.w, sz.h)
+            layout.draw(p, l, theme, app.tray, hk, hi, hr, now)
+            platform.end_frame(mut app.plat, surface, p)
+            let li = find_layout(app, surface)
+            let out_at = platform.output_at_for_surface(app.plat, surface)
+            if li >= 0 {
+                app.layouts[li.to_u64()].layout = l
+                app.layouts[li.to_u64()].monitor = mon
+                app.layouts[li.to_u64()].output_at = out_at
+            } else {
+                app.layouts.push(BarSnapshot { surface, monitor: mon, output_at: out_at, layout: l })
+            }
+        } else {
+            app.dirty = true
+        }
+    }
+
+    // Popup surface.
+    if app.popup_surface != 0 && platform.surface_ready(app.plat, app.popup_surface) {
+        let at = app.popup_surface
+        if platform.begin_frame(mut app.plat, at) is .Some(p) {
+            let sz = platform.surface_size(app.plat, at)
+            let rect = Rect { x: 0.0, y: 0.0, w: sz.w, h: sz.h }
+            ui.clear(p, sz.w, sz.h)
+            match app.popup_kind {
+                POPUP_CALENDAR => calendar.draw(p, app.cal, theme, now),
+                POPUP_AUDIO => data.draw_audio_popup(p, app.data, theme),
+                POPUP_WIDGETS => widgets.draw_popup(p, app.widgets, app.data, theme, app.widgets.popup_page, rect),
+                POPUP_TRAY => tray.draw_popup(p, app.tray, theme, sz),
+                _ => {},
+            }
+            platform.end_frame(mut app.plat, at, p)
+        } else {
+            app.dirty = true
+        }
+    } else if app.popup_surface != 0 {
+        app.dirty = true
+    }
+
+    // Tooltip surface.
+    if app.tooltip_surface != 0 && platform.surface_ready(app.plat, app.tooltip_surface) {
+        let at = app.tooltip_surface
+        if platform.begin_frame(mut app.plat, at) is .Some(p) {
+            let sz = platform.surface_size(app.plat, at)
+            ui.clear(p, sz.w, sz.h)
+            layout.draw_tooltip(p, theme, app.tooltip_hint, sz)
+            platform.end_frame(mut app.plat, at, p)
+        } else {
+            app.dirty = true
+        }
+    } else if app.tooltip_surface != 0 {
+        app.dirty = true
+    }
+}

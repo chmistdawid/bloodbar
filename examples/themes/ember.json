@@ -1,0 +1,20 @@
+{
+  "font": "Iosevka Nerd Font Mono",
+  "symbolFont": "Iosevka Nerd Font",
+  "fontSize": 14,
+  "height": 32,
+  "margin": 6,
+  "reloadMs": 500,
+  "colors": {
+    "background": "#17120f",
+    "popup": "#211915",
+    "border": "#4a392e",
+    "text": "#ecd7bf",
+    "bright": "#fff3e4",
+    "secondary": "#c9ab8e",
+    "dim": "#bda28a",
+    "hover": "#2a1f19",
+    "selected": "#3b2a1e",
+    "attention": "#56320f"
+  }
+}

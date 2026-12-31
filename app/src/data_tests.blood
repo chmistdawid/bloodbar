@@ -1,0 +1,608 @@
+/// Pure tests for the data module. No system actions are performed.
+namespace bloodbar
+
+test "data_cpu_parser_excludes_guest_duplicates" {
+    let parsed = data_parse_cpu_stat("cpu 100 20 30 400 50 6 7 8 80 10\n")
+    let .Some(v) = parsed else { assert false; return }
+    assert v.0 == 621u64
+    assert v.1 == 450u64
+}
+
+test "data_memory_parser_reclaimable_cache" {
+    let parsed = data_parse_meminfo("MemTotal: 1000 kB\nMemFree: 100 kB\nMemAvailable: 600 kB\n")
+    let .Some(v) = parsed else { assert false; return }
+    assert v.0 == 409600u64
+    assert v.1 == 1024000u64
+    assert data_percent_u8(v.0, v.1) == .Some(40u8)
+}
+
+test "data_disk_parser_and_reserved_blocks" {
+    let text = "Filesystem 1B-blocks Used Available Capacity Mounted on\n/dev/sda1 1000 400 400 50% /\n"
+    let parsed = data_parse_df(text)
+    let .Some(v) = parsed else { assert false; return }
+    assert v.0 == 400u64
+    assert v.1 == 1000u64
+    assert v.2 == 400u64
+    assert data_percent_u8(v.0, v.0 + v.2) == .Some(50u8)
+    assert data_parse_df("only header\n") == .None
+}
+
+test "data_network_ip_parser_filters_global" {
+    let text = r#"[{"addr_info":[{"local":"192.0.2.10","prefixlen":24,"scope":"global"},{"local":"169.254.1.2","prefixlen":16,"scope":"link"}]}]"#
+    let parsed = data_parse_ip_json(text)
+    assert parsed.1 == false
+    assert parsed.0.len() == 1u64
+    assert parsed.0[0] == "192.0.2.10/24"
+    let broken = data_parse_ip_json(r#"[{"addr_info":[{"local":"192.0.2.10","scope":"global"}]}]"#)
+    assert broken.1 == true
+    let invalid = data_parse_ip_json("not json")
+    assert invalid.1 == true
+}
+
+test "data_traffic_uses_elapsed_and_resets" {
+    let ok = data_traffic_rate(true, true, 10000i64, 13000i64, 100u64, 200u64, 400u64, 800u64)
+    assert ok == .Some((100u64, 200u64))
+    assert data_traffic_rate(true, true, 14000i64, 15000i64, 400u64, 800u64, 0u64, 0u64) == .None
+    assert data_traffic_rate(false, true, 10000i64, 13000i64, 100u64, 200u64, 400u64, 800u64) == .None
+    assert data_traffic_rate(true, false, 10000i64, 13000i64, 100u64, 200u64, 400u64, 800u64) == .None
+    assert data_traffic_rate(true, true, 10000i64, 10000i64, 100u64, 200u64, 400u64, 800u64) == .None
+}
+
+test "data_audio_popup_layout" {
+    assert data_audio_popup_height(0u64) == 138.0
+    assert data_audio_popup_height(1u64) == 164.0
+    assert data_audio_popup_height(3u64) == 224.0
+    assert data_audio_row_at(3u64, 124.0) == 0
+    assert data_audio_row_at(3u64, 149.0) == 0
+    assert data_audio_row_at(3u64, 150.0) == -1
+    assert data_audio_row_at(3u64, 154.0) == 1
+    assert data_audio_row_at(3u64, 184.0) == 2
+    assert data_audio_row_at(3u64, 214.0) == -1
+    assert data_audio_row_at(2u64, 184.0) == -1
+    assert data_audio_row_at(3u64, 10.0) == -1
+}
+
+test "data_text_truncate_and_volume_helpers" {
+    let short = data_truncate_32("short")
+    assert short == "short"
+    let thirty_two = "a".repeat(32u64)
+    assert data_truncate_32(thirty_two) == thirty_two
+    let thirty_three = "a".repeat(33u64)
+    let cut = "a".repeat(31u64)
+    cut.push("…")
+    assert data_truncate_32(thirty_three) == cut
+    assert data_clamp01(-2.0) == 0.0
+    assert data_clamp01(0.42) == 0.42
+    assert data_clamp01(3.0) == 1.0
+    assert data_percent_u8(0u64, 0u64) == .None
+    assert data_percent_u8(5u64, 3u64) == .Some(100u8)
+    assert data_parse_u64("42") == .Some(42u64)
+    assert data_parse_u64("x") == .None
+    assert data_parse_i64("-7") == .Some(-7i64)
+    assert data_parse_i64("") == .None
+}
+
+test "data_pactl_volume_parser" {
+    let parsed = std.json.Value.parse(r#"{"front-left":{"value":32768,"value_percent":"50%"},"front-right":{"value":32768}}"#) catch { _ => { assert false; return } }
+    assert data_pactl_volume(.Some(parsed)) == .Some(0.5)
+    assert data_pactl_volume(.None) == .None
+    let loud = std.json.Value.parse(r#"{"mono":{"value":131072}}"#) catch { _ => { assert false; return } }
+    assert data_pactl_volume(.Some(loud)) == .Some(1.0)
+   let empty = std.json.Value.parse(r#"{}"#) catch { _ => { assert false; return } }
+    assert data_pactl_volume(.Some(empty)) == .None
+}
+
+test "data_hypr_event_urgency_and_addresses" {
+    let h = data_hypr_empty(0i64)
+    assert data_hypr_handle_event(mut h, "urgent>>0xABC") == true
+    assert h.pending_urgent.len() == 1u64
+    assert data_hypr_handle_event(mut h, "windowtitlev2>>0x1,Hello") == true
+    assert data_hypr_handle_event(mut h, "unknown>>x") == false
+    assert data_same_address("0xabc", "abc") == true
+    assert data_same_address("0xabc", "0xdef") == false
+    assert data_strip_0x("0x123") == "123"
+    assert data_strip_0x("123") == "123"
+}
+
+test "data_media_metadata_and_seek_text" {
+    let parsed = data_parse_media_metadata("Playing\tTitle\tArtist A, Artist B\t123456789\t5000000\n")
+    let .Some(m) = parsed else { assert false; return }
+    assert m.0 == "Playing"
+    assert m.1 == "Title"
+    assert m.2 == "Artist A, Artist B"
+    assert m.3 == 123456u64
+    assert m.4 == 5000u64
+    assert data_parse_media_metadata("bad").is_none()
+    assert data_seconds_text(12345u64) == "12.345"
+    assert data_seconds_text(5000u64) == "5.000"
+    assert data_seconds_text(5u64) == "0.005"
+    assert data_busctl_name("spotify") == "org.mpris.MediaPlayer2.spotify"
+}
+
+test "data_mpris_busctl_json_shapes" {
+    let caps_text = r#"{"type":"a{sv}","data":[{"CanGoNext":{"type":"b","data":true},"CanGoPrevious":{"type":"b","data":false},"CanSeek":{"type":"b","data":true},"CanControl":{"type":"b","data":true},"CanPlay":{"type":"b","data":true},"CanPause":{"type":"b","data":true}}]}"#
+    let caps = std.json.decode<DataGetAllCaps>(caps_text) catch { _ => { assert false; return } }
+    assert caps.data.len() == 1u64
+    let cap = caps.data[0]
+    let can_control = if cap.CanControl is .Some(v) { if v.data is .Some(b) { b } else { false } } else { false }
+    let can_next = if cap.CanGoNext is .Some(v) { if v.data is .Some(b) { b } else { false } } else { false }
+    let can_prev = if cap.CanGoPrevious is .Some(v) { if v.data is .Some(b) { b } else { true } } else { true }
+    assert can_control == true
+    assert can_next == true
+    assert can_prev == false
+    let id_text = r#"{"type":"a{sv}","data":[{"Identity":{"type":"s","data":"Spotify"}}]}"#
+    let ident = std.json.decode<DataGetAllIdentity>(id_text) catch { _ => { assert false; return } }
+    assert ident.data.len() == 1u64
+    let id_item = ident.data[0]
+    let ident_ok = if id_item.Identity is .Some(v) { if v.data is .Some(s) { s == "Spotify" } else { false } } else { false }
+    assert ident_ok
+}
+
+test "data_hypr_dispatch_commands_support_lua_and_legacy" {
+    assert data_hypr_lua_dispatch_command(3i64) == "dispatch hl.dsp.focus({ workspace = 3 })"
+    assert data_hypr_legacy_dispatch_command(3i64) == "dispatch workspace 3"
+    assert data_hypr_dispatch_unsupported("Invalid dispatcher\n") == true
+    assert data_hypr_dispatch_unsupported("Unknown dispatcher: hl.dsp.focus") == true
+    assert data_hypr_dispatch_unsupported("unknown request") == true
+    assert data_hypr_dispatch_unsupported("ok\n") == false
+    assert data_hypr_dispatch_unsupported("") == false
+}
+
+test "data_hypr_v2_workspace_and_window_events" {
+    let h = data_hypr_empty(0i64)
+    assert data_hypr_handle_event(mut h, "workspacev2>>2,dev") == true
+    assert data_hypr_handle_event(mut h, "createworkspacev2>>3,tmp") == true
+    assert data_hypr_handle_event(mut h, "destroyworkspacev2>>3,tmp") == true
+    assert data_hypr_handle_event(mut h, "moveworkspacev2>>3,dev") == true
+    assert data_hypr_handle_event(mut h, "movewindowv2>>0x1,3,kitty") == true
+    assert data_hypr_handle_event(mut h, "windowtitlev2>>0x1,Hello") == true
+    assert data_hypr_handle_event(mut h, "urgentv2>>0xABC") == true
+    assert h.pending_urgent.len() == 1u64
+    assert data_hypr_handle_event(mut h, "openwindow>>0x2,3,app,Title") == true
+    assert data_hypr_handle_event(mut h, "closewindow>>0x2") == true
+    assert data_hypr_handle_event(mut h, "unknownv2>>x") == false
+}
+
+test "data_hypr_backoff_grows_and_caps" {
+    assert data_hypr_backoff_ms(2000i64, 0u64) == 2000i64
+    assert data_hypr_backoff_ms(2000i64, 1u64) == 2000i64
+    assert data_hypr_backoff_ms(2000i64, 2u64) == 4000i64
+    assert data_hypr_backoff_ms(2000i64, 3u64) == 8000i64
+    assert data_hypr_backoff_ms(2000i64, 6u64) == 30000i64
+    assert data_hypr_backoff_ms(2000i64, 50u64) == 30000i64
+}
+
+test "data_staleness_advances_only_on_actual_readings" {
+    provide { std.sys.Fs.Empty, std.sys.Process.Test } {
+        let d = data.init(1000i64)
+        assert !d.available
+        assert d.last_sample_ms < 0i64
+        data.tick(mut d, 2000i64)
+        assert !d.available
+        assert d.last_sample_ms < 0i64
+        assert d.samples.len() == 0u64
+        // A previously fresh snapshot stays fresh during transient failures
+        // until the stale threshold, without advancing last_sample_ms.
+        d.available = true
+        d.last_sample_ms = 1000i64
+        d.next_sample_ms = 2000i64
+        data.tick(mut d, 4000i64)
+        assert d.available
+        assert d.last_sample_ms == 1000i64
+        data.tick(mut d, 12000i64)
+        assert !d.available
+        assert d.last_sample_ms == 1000i64
+    }
+}
+
+test "data_audio_slider_leave_finalizes_or_reverts" {
+    provide { std.sys.Fs.Empty, std.sys.Process.Test } {
+        let d = data.init(0i64)
+        d.audio.available = true
+        d.audio.volume = 0.2
+        let acts = actions.new()
+        let sz = Size { w: 330.0, h: 200.0 }
+        let slider_y = 80.0
+        let press = Event { kind: .Press, x: 14.0 + 208.0 * 0.8, y: slider_y, button: 1, delta: 0.0, key: 0, modifiers: 0, text: "" }
+        assert !data.audio_popup_event(mut d, press, sz, mut acts)
+        assert d.audio.popup_dragging
+        let drag_move = Event { kind: .Move, x: 14.0 + 208.0 * 0.5, y: slider_y, button: 0, delta: 0.0, key: 0, modifiers: 0, text: "" }
+        assert !data.audio_popup_event(mut d, drag_move, sz, mut acts)
+        assert d.audio.volume > 0.49 && d.audio.volume < 0.51
+        let leave = Event { kind: .Leave, x: 0.0, y: 0.0, button: 0, delta: 0.0, key: 0, modifiers: 0, text: "" }
+        assert !data.audio_popup_event(mut d, leave, sz, mut acts)
+        assert !d.audio.popup_dragging
+        assert d.audio.volume > 0.49 && d.audio.volume < 0.51
+        // Escape during a drag reverts to the drag-start volume.
+        let press2 = Event { kind: .Press, x: 14.0 + 208.0 * 0.8, y: slider_y, button: 1, delta: 0.0, key: 0, modifiers: 0, text: "" }
+        assert !data.audio_popup_event(mut d, press2, sz, mut acts)
+        assert d.audio.popup_dragging
+        let drag_move2 = Event { kind: .Move, x: 14.0 + 208.0 * 0.2, y: slider_y, button: 0, delta: 0.0, key: 0, modifiers: 0, text: "" }
+        assert !data.audio_popup_event(mut d, drag_move2, sz, mut acts)
+        let escape = Event { kind: .Key, x: 0.0, y: 0.0, button: 0, delta: 0.0, key: DATA_KEY_ESCAPE, modifiers: 0, text: "" }
+        assert data.audio_popup_event(mut d, escape, sz, mut acts)
+        assert !d.audio.popup_dragging
+        assert d.audio.volume > 0.49 && d.audio.volume < 0.51
+        // Release commits the drag target.
+        let press3 = Event { kind: .Press, x: 14.0 + 208.0 * 0.8, y: slider_y, button: 1, delta: 0.0, key: 0, modifiers: 0, text: "" }
+        assert !data.audio_popup_event(mut d, press3, sz, mut acts)
+        assert d.audio.popup_dragging
+        let drag_move3 = Event { kind: .Move, x: 14.0 + 208.0 * 0.3, y: slider_y, button: 0, delta: 0.0, key: 0, modifiers: 0, text: "" }
+        assert !data.audio_popup_event(mut d, drag_move3, sz, mut acts)
+        let release = Event { kind: .Release, x: 14.0 + 208.0 * 0.3, y: slider_y, button: 0, delta: 0.0, key: 0, modifiers: 0, text: "" }
+        assert !data.audio_popup_event(mut d, release, sz, mut acts)
+        assert !d.audio.popup_dragging
+        assert d.audio.volume > 0.29 && d.audio.volume < 0.31
+    }
+}
+
+test "data_close_audio_popup reverts drag and clears hover state" {
+    provide { std.sys.Fs.Empty, std.sys.Process.Test } {
+        let d = data.init(0i64)
+        d.audio.available = true
+        d.audio.volume = 0.4
+        let acts = actions.new()
+        let sz = Size { w: 330.0, h: 200.0 }
+        let slider_y = 80.0
+        let press = Event { kind: .Press, x: 14.0 + 208.0 * 0.8, y: slider_y, button: 1, delta: 0.0, key: 0, modifiers: 0, text: "" }
+        assert !data.audio_popup_event(mut d, press, sz, mut acts)
+        assert d.audio.popup_dragging
+        let drag_move = Event { kind: .Move, x: 14.0 + 208.0 * 0.5, y: slider_y, button: 0, delta: 0.0, key: 0, modifiers: 0, text: "" }
+        assert !data.audio_popup_event(mut d, drag_move, sz, mut acts)
+        assert d.audio.volume > 0.49 && d.audio.volume < 0.51
+        data.close_audio_popup(mut d)
+        assert !d.audio.popup_dragging
+        assert d.audio.popup_hover == -1
+        assert d.audio.popup_drag_volume == 0.0
+        assert d.audio.volume > 0.39 && d.audio.volume < 0.41
+        // A stale release after external close must not commit the discarded drag.
+        let release = Event { kind: .Release, x: 14.0 + 208.0 * 0.5, y: slider_y, button: 0, delta: 0.0, key: 0, modifiers: 0, text: "" }
+        assert !data.audio_popup_event(mut d, release, sz, mut acts)
+        assert d.audio.volume > 0.39 && d.audio.volume < 0.41
+        d.audio.popup_hover = 2
+        data.close_audio_popup(mut d)
+        assert d.audio.popup_hover == -1
+        assert !d.audio.popup_dragging
+    }
+}
+
+priv fn data_mock_script() -> str {
+    r##"import os,socket,sys,time
+path,ready,mode,reply,log=sys.argv[1:6]
+try:
+    os.unlink(path)
+except OSError:
+    pass
+s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+s.bind(path)
+s.listen(8)
+with open(ready,'wb') as f:
+    f.write(b'1')
+def write_log(data):
+    with open(log,'ab') as f:
+        f.write(data)
+if mode == 'silent':
+    c,_=s.accept()
+    data=c.recv(4096)
+    write_log(data+b'\n')
+    time.sleep(10)
+elif mode == 'single':
+    c,_=s.accept()
+    data=c.recv(4096)
+    write_log(data+b'\n')
+    c.sendall(reply.encode()+b'\n')
+    c.close()
+elif mode == 'oversize':
+    c,_=s.accept()
+    c.recv(4096)
+    c.sendall(b'x'*4000001)
+    c.close()
+elif mode == 'fallback':
+    c,_=s.accept()
+    d1=c.recv(4096)
+    write_log(d1+b'\n')
+    c.sendall(b'Invalid dispatcher\n')
+    c.close()
+    c2,_=s.accept()
+    d2=c2.recv(4096)
+    write_log(d2+b'\n')
+    c2.sendall(b'ok\n')
+    c2.close()
+elif mode == 'fallback_reject':
+    c,_=s.accept()
+    d1=c.recv(4096)
+    write_log(d1+b'\n')
+    c.sendall(b'Invalid dispatcher\n')
+    c.close()
+    c2,_=s.accept()
+    d2=c2.recv(4096)
+    write_log(d2+b'\n')
+    c2.sendall(reply.encode()+b'\n')
+    c2.close()
+s.close()
+"##
+}
+
+priv fn data_mock_start(path: str, ready: str, mode: str, reply: str, log: str) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let cmd = std.sys.command("python3")
+    std.sys.arg(mut cmd, "-u")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, data_mock_script())
+    std.sys.arg(mut cmd, path)
+    std.sys.arg(mut cmd, ready)
+    std.sys.arg(mut cmd, mode)
+    std.sys.arg(mut cmd, reply)
+    std.sys.arg(mut cmd, log)
+    let env = Vec.new<str>()
+    env.push("PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+    cmd.env = .Some(env)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { std.sys.IoError { .. } => return .None }
+    .Some(child)
+}
+
+priv fn data_wait_file(path: str, max_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let waited = 0u64
+    while waited < max_ms {
+        let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+        if exists { return true }
+        std.time.sleep(std.time.millis(5i64))
+        waited += 5u64
+    }
+    false
+}
+
+priv fn data_read_file(path: str) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return "" }
+    text
+}
+
+@timeout(ms: 2500)
+test "data_hypr_request_silent_socket_is_bounded" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bloodbar-data-silent", { dir =>
+            let path = dir.clone()
+            path.push("/cmd.sock")
+            let ready = dir.clone()
+            ready.push("/ready")
+            let log = dir.clone()
+            log.push("/log")
+            let .Some(child) = data_mock_start(path.clone(), ready.clone(), "silent", "", log.clone()) else { assert false; return }
+            if !data_wait_file(ready.clone(), 2000u64) {
+                child.abort()
+                assert false
+                return
+            }
+            let start = std.sys.Clock.now()
+            let deadline = start + 120_000_000u64
+            let got = data_hypr_request(path, "j/workspaces", deadline)
+            let elapsed_ms = (std.sys.Clock.now() - start) / 1_000_000u64
+            child.abort()
+            assert got.is_none()
+            assert elapsed_ms < 1000u64
+        }) catch { std.sys.IoError { .. } => assert false }
+    }
+}
+
+@timeout(ms: 2500)
+test "data_hypr_request_successful_reply_and_size_cap" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bloodbar-data-reply", { dir =>
+            let path = dir.clone()
+            path.push("/cmd.sock")
+            let ready = dir.clone()
+            ready.push("/ready")
+            let log = dir.clone()
+            log.push("/log")
+            let .Some(child) = data_mock_start(path.clone(), ready.clone(), "single", "workspace-ok", log.clone()) else { assert false; return }
+            if !data_wait_file(ready.clone(), 2000u64) {
+                child.abort()
+                assert false
+                return
+            }
+            let deadline = std.sys.Clock.now() + 500_000_000u64
+            let got = data_hypr_request(path.clone(), "j/workspaces", deadline)
+            child.abort()
+            let .Some(text) = got else { assert false; return }
+            assert text == "workspace-ok\n"
+            assert data_read_file(log.clone()) == "j/workspaces\n"
+            // Oversized replies fail instead of growing without bound.
+            let path2 = dir.clone()
+            path2.push("/big.sock")
+            let ready2 = dir.clone()
+            ready2.push("/ready2")
+            let log2 = dir.clone()
+            log2.push("/log2")
+            let .Some(big_child) = data_mock_start(path2.clone(), ready2.clone(), "oversize", "", log2) else { assert false; return }
+            if !data_wait_file(ready2, 2000u64) {
+                big_child.abort()
+                assert false
+                return
+            }
+            let deadline2 = std.sys.Clock.now() + 1_000_000_000u64
+            let big = data_hypr_request(path2, "j/workspaces", deadline2)
+            big_child.abort()
+            assert big.is_none()
+        }) catch { std.sys.IoError { .. } => assert false }
+    }
+}
+
+@timeout(ms: 3000)
+test "data_hypr_dispatch_falls_back_only_on_explicit_unsupported" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bloodbar-data-dispatch", { dir =>
+            let path = dir.clone()
+            path.push("/cmd.sock")
+            let ready = dir.clone()
+            ready.push("/ready")
+            let log = dir.clone()
+            log.push("/log")
+            let .Some(child) = data_mock_start(path.clone(), ready.clone(), "fallback", "", log.clone()) else { assert false; return }
+            if !data_wait_file(ready.clone(), 2000u64) {
+                child.abort()
+                assert false
+                return
+            }
+            let deadline = std.sys.Clock.now() + 1_000_000_000u64
+            let ok = data_hypr_dispatch_workspace(path, 4i64, deadline)
+            child.abort()
+            assert ok
+            assert data_read_file(log.clone()) == "dispatch hl.dsp.focus({ workspace = 4 })\ndispatch workspace 4\n"
+            // A silent/timeout reply must not trigger a legacy fallback attempt.
+            let silent_path = dir.clone()
+            silent_path.push("/silent.sock")
+            let ready2 = dir.clone()
+            ready2.push("/ready2")
+            let log2 = dir.clone()
+            log2.push("/log2")
+            let .Some(silent_child) = data_mock_start(silent_path.clone(), ready2.clone(), "silent", "", log2.clone()) else { assert false; return }
+            if !data_wait_file(ready2, 2000u64) {
+                silent_child.abort()
+                assert false
+                return
+            }
+            let deadline2 = std.sys.Clock.now() + 120_000_000u64
+            let ok2 = data_hypr_dispatch_workspace(silent_path, 4i64, deadline2)
+            silent_child.abort()
+            assert !ok2
+            let _ = data_wait_file(log2.clone(), 200u64)
+            let logged = data_read_file(log2)
+            assert logged.contains("dispatch hl.dsp.focus({ workspace = 4 })")
+            assert !logged.contains("dispatch workspace")
+        }) catch { std.sys.IoError { .. } => assert false }
+    }
+}
+
+@timeout(ms: 4000)
+test "data_hypr_dispatch_requires_explicit_ok" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bloodbar-data-dispatch-ack", { dir =>
+            // Explicit ok acknowledges without a fallback.
+            let ok_path = dir.clone()
+            ok_path.push("/ok.sock")
+            let ok_ready = dir.clone()
+            ok_ready.push("/ok-ready")
+            let ok_log = dir.clone()
+            ok_log.push("/ok-log")
+            let .Some(ok_child) = data_mock_start(ok_path.clone(), ok_ready.clone(), "single", "ok", ok_log.clone()) else { assert false; return }
+            if !data_wait_file(ok_ready, 2000u64) {
+                ok_child.abort()
+                assert false
+                return
+            }
+            let deadline = std.sys.Clock.now() + 500_000_000u64
+            let ok = data_hypr_dispatch_workspace(ok_path, 4i64, deadline)
+            ok_child.abort()
+            assert ok
+            assert data_read_file(ok_log) == "dispatch hl.dsp.focus({ workspace = 4 })\n"
+            // Error replies and empty replies do not acknowledge or trigger fallback.
+            let err_path = dir.clone()
+            err_path.push("/err.sock")
+            let err_ready = dir.clone()
+            err_ready.push("/err-ready")
+            let err_log = dir.clone()
+            err_log.push("/err-log")
+            let .Some(err_child) = data_mock_start(err_path.clone(), err_ready.clone(), "single", "Failed to focus workspace", err_log.clone()) else { assert false; return }
+            if !data_wait_file(err_ready, 2000u64) {
+                err_child.abort()
+                assert false
+                return
+            }
+            let deadline2 = std.sys.Clock.now() + 500_000_000u64
+            let err_ok = data_hypr_dispatch_workspace(err_path, 4i64, deadline2)
+            err_child.abort()
+            assert !err_ok
+            assert data_read_file(err_log) == "dispatch hl.dsp.focus({ workspace = 4 })\n"
+            let empty_path = dir.clone()
+            empty_path.push("/empty.sock")
+            let empty_ready = dir.clone()
+            empty_ready.push("/empty-ready")
+            let empty_log = dir.clone()
+            empty_log.push("/empty-log")
+            let .Some(empty_child) = data_mock_start(empty_path.clone(), empty_ready.clone(), "single", "", empty_log.clone()) else { assert false; return }
+            if !data_wait_file(empty_ready, 2000u64) {
+                empty_child.abort()
+                assert false
+                return
+            }
+            let deadline3 = std.sys.Clock.now() + 500_000_000u64
+            let empty_ok = data_hypr_dispatch_workspace(empty_path, 4i64, deadline3)
+            empty_child.abort()
+            assert !empty_ok
+            assert data_read_file(empty_log) == "dispatch hl.dsp.focus({ workspace = 4 })\n"
+            // A rejected legacy fallback fails without another retry.
+            let reject_path = dir.clone()
+            reject_path.push("/reject.sock")
+            let reject_ready = dir.clone()
+            reject_ready.push("/reject-ready")
+            let reject_log = dir.clone()
+            reject_log.push("/reject-log")
+            let .Some(reject_child) = data_mock_start(reject_path.clone(), reject_ready.clone(), "fallback_reject", "Invalid workspace", reject_log.clone()) else { assert false; return }
+            if !data_wait_file(reject_ready, 2000u64) {
+                reject_child.abort()
+                assert false
+                return
+            }
+            let deadline4 = std.sys.Clock.now() + 500_000_000u64
+            let reject_ok = data_hypr_dispatch_workspace(reject_path, 4i64, deadline4)
+            reject_child.abort()
+            assert !reject_ok
+            assert data_read_file(reject_log) == "dispatch hl.dsp.focus({ workspace = 4 })\ndispatch workspace 4\n"
+        }) catch { std.sys.IoError { .. } => assert false }
+    }
+}
+
+@timeout(ms: 2500)
+test "data_hypr_refresh_failure_preserves_previous_snapshot" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bloodbar-data-refresh", { dir =>
+            let path = dir.clone()
+            path.push("/cmd.sock")
+            let ready = dir.clone()
+            ready.push("/ready")
+            let log = dir.clone()
+            log.push("/log")
+            let .Some(child) = data_mock_start(path.clone(), ready.clone(), "silent", "", log.clone()) else { assert false; return }
+            if !data_wait_file(ready.clone(), 2000u64) {
+                child.abort()
+                assert false
+                return
+            }
+            let h = data_hypr_empty(1000i64)
+            h.available = true
+            h.active_window_address = "0xabc"
+            h.active_window_title = "keep title"
+            h.active_window_class = "keep-class"
+            h.active_monitor = "DP-1"
+            h.workspaces.push(HyprWorkspace {
+                id: 1i64,
+                name: "one",
+                monitor: "DP-1",
+                monitor_id: 0i64,
+                active: true,
+                urgent: false,
+                focused: true,
+                windows: 1u64,
+                last_window: "0xabc",
+            })
+            h.cmd_path = path
+            let deadline = std.sys.Clock.now() + 120_000_000u64
+            let ok = data_hypr_refresh_impl(mut h, deadline)
+            child.abort()
+            assert !ok
+            assert h.available
+            assert h.active_window_address == "0xabc"
+            assert h.active_window_title == "keep title"
+            assert h.active_window_class == "keep-class"
+            assert h.active_monitor == "DP-1"
+            assert h.workspaces.len() == 1u64 && h.workspaces[0].name == "one"
+        }) catch { std.sys.IoError { .. } => assert false }
+    }
+}

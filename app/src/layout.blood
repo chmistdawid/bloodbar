@@ -1,0 +1,1126 @@
+/// Responsive bar layout, drawing and pointer hit testing.
+namespace bloodbar
+
+pub const HIT_NONE: u32 = 0
+pub const HIT_WORKSPACE: u32 = 1
+pub const HIT_TITLE: u32 = 2
+pub const HIT_CLOCK: u32 = 3
+pub const HIT_CPU: u32 = 4
+pub const HIT_MEM: u32 = 5
+pub const HIT_DISK: u32 = 6
+pub const HIT_SUMMARY: u32 = 7
+pub const HIT_TIMER: u32 = 8
+pub const HIT_MEDIA: u32 = 9
+pub const HIT_MIC: u32 = 10
+pub const HIT_WIDGETS: u32 = 11
+pub const HIT_AUDIO: u32 = 12
+pub const HIT_NET: u32 = 13
+pub const HIT_TRAY: u32 = 14
+pub const HIT_DIVIDER: u32 = 15
+
+pub const ICON_CPU: str = ""
+pub const ICON_MEM: str = ""
+pub const ICON_DISK: str = ""
+pub const ICON_PLAY: str = ""
+pub const ICON_PAUSE: str = ""
+pub const ICON_MIC_ON: str = ""
+pub const ICON_MIC_OFF: str = ""
+pub const ICON_WIDGETS: str = ""
+pub const ICON_AUDIO_NONE: str = "󰝟"
+pub const ICON_AUDIO_MUTED: str = ""
+pub const ICON_AUDIO_ON: str = ""
+pub const ICON_NET_ON: str = "󰈀"
+pub const ICON_NET_OFF: str = "󰈂"
+
+pub struct ButtonBox {
+    pub kind: u32
+    pub index: u64
+    pub rect: Rect
+    pub prefix: str
+    pub text: str
+    pub text_color: Color
+    pub bold: bool
+    pub selected: bool
+    pub attention: bool
+    pub hint: str
+    pub active: bool
+    pub focused: bool
+}
+
+pub struct BarLayout {
+    pub width: f64
+    pub height: f64
+    pub workspace_boxes: Vec<ButtonBox>
+    pub title_rect: Rect
+    pub title_text: str
+    pub clock: ButtonBox
+    pub right_boxes: Vec<ButtonBox>
+    pub compact: bool
+    pub narrow: bool
+    pub show_stats: bool
+    pub show_summary: bool
+}
+
+pub struct BarHit {
+    pub kind: u32
+    pub index: u64
+    pub rect: Rect
+}
+
+@derive(Copy)
+pub struct HitResult {
+    pub kind: u32
+    pub index: u64
+    pub rect: Rect
+}
+
+fn opt_percent(d: SystemData, value: Option<u8>) -> str {
+    if !d.available { return "—" }
+    match value {
+        .Some(v) => "${v}%"
+        .None => "—"
+    }
+}
+
+fn gib(value: u64) -> str {
+    let tenths = (value * 10u64 + 536870912u64) / 1073741824u64
+    "${tenths / 10}.${tenths % 10} GiB"
+}
+
+// Ink widths at 14 px compensate for Pango's half-width Nerd Font symbol advance.
+fn symbol_width(prefix: str) -> f64 {
+    if prefix == ICON_CPU { return 14.0 }
+    if prefix == ICON_MEM { return 14.0 }
+    if prefix == ICON_DISK { return 13.0 }
+    if prefix == ICON_PLAY { return 10.0 }
+    if prefix == ICON_PAUSE { return 9.0 }
+    if prefix == ICON_MIC_ON { return 8.0 }
+    if prefix == ICON_MIC_OFF { return 14.0 }
+    if prefix == ICON_WIDGETS { return 12.0 }
+    if prefix == ICON_AUDIO_NONE { return 11.0 }
+    if prefix == ICON_AUDIO_MUTED { return 13.0 }
+    if prefix == ICON_AUDIO_ON { return 14.0 }
+    if prefix == ICON_NET_ON { return 12.0 }
+    if prefix == ICON_NET_OFF { return 11.0 }
+    0.0
+}
+
+fn icon_width(p: Painter, theme: Theme, prefix: str) -> f64 needs { UiC } {
+    if prefix.is_empty() { return 0.0 }
+    let ink = symbol_width(prefix)
+    if ink > 0.0 { return ink * theme.font_size / 14.0 }
+    ui.text_width(p, theme, prefix, theme.font_size, true, false)
+}
+
+fn text_width_of(p: Painter, theme: Theme, text: str, bold: bool) -> f64 needs { UiC } {
+    if text.is_empty() { return 0.0 }
+    ui.text_width(p, theme, text, theme.font_size, false, bold)
+}
+
+fn box_width(p: Painter, theme: Theme, prefix: str, text: str, min_width: f64, bold: bool) -> f64 needs { UiC } {
+    let pw = icon_width(p, theme, prefix)
+    let tw = text_width_of(p, theme, text, bold)
+    let label = if pw > 0.0 && tw > 0.0 { pw + 7.0 + tw } else { pw + tw }
+    let natural = label + 20.0
+    if natural > min_width { natural } else { min_width }
+}
+
+priv fn make_button(kind: u32, index: u64, prefix: str, text: str, color: Color, bold: bool, selected: bool, attention: bool, hint: str) -> ButtonBox {
+    ButtonBox {
+        kind, index, rect: Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+        prefix: prefix.clone(), text: text.clone(), text_color: color, bold, selected, attention,
+        hint: hint.clone(), active: false, focused: false,
+    }
+}
+
+priv fn divider_button(theme: Theme) -> ButtonBox {
+    let b = make_button(HIT_DIVIDER, 0, "", "", theme.border, false, false, false, "")
+    b.rect = Rect { x: 0.0, y: 0.0, w: 1.0, h: 14.0 }
+    b
+}
+
+priv fn workspace_button(p: Painter, theme: Theme, ws: HyprWorkspace, x: f64, y: f64) -> ButtonBox needs { UiC } {
+    let bw = box_width(p, theme, "", ws.name, 30.0, ws.active)
+    let color = if ws.active || ws.urgent { theme.bright } else { theme.dim }
+    let hint = "Workspace ${ws.name}"
+    if !ws.monitor.is_empty() { hint.push(" · ${ws.monitor}") }
+    hint.push("\n${ws.windows} windows")
+    let b = make_button(HIT_WORKSPACE, ws.id.to_u64(), "", ws.name, color, ws.active, false, ws.urgent, hint)
+    b.rect = Rect { x, y, w: bw, h: 26.0 }
+    b.active = ws.active
+    b.focused = ws.focused
+    b
+}
+
+priv fn clock_button(p: Painter, theme: Theme, width: f64, height: f64, btn_y: f64, narrow: bool, cal: CalendarState, calendar_open: bool) -> ButtonBox needs { UiC } {
+    let _ = height
+    let clock_text = if narrow { cal.clock_short.clone() } else { cal.clock_full.clone() }
+    let cw = box_width(p, theme, "", clock_text, 0.0, false)
+    let clock_x = (width - cw) / 2.0
+    ButtonBox {
+        kind: HIT_CLOCK, index: 0,
+        rect: Rect { x: clock_x, y: btn_y, w: cw, h: 26.0 },
+        prefix: "", text: clock_text.clone(), text_color: theme.bright, bold: false,
+        selected: calendar_open, attention: false,
+        hint: if calendar_open { "" } else { "Show calendar · right-click for year view" }.clone(),
+        active: false, focused: false,
+    }
+}
+
+priv fn cpu_button(p: Painter, theme: Theme, d: SystemData, x: f64, y: f64) -> ButtonBox needs { UiC } {
+    let cpu_text = opt_percent(d, d.cpu)
+    let hint = "CPU usage · $cpu_text\nClick for htop · right-click for hardware"
+    let attention = d.available && (d.cpu ?? 0u8) >= 90u8
+    let b = make_button(HIT_CPU, 0, ICON_CPU, cpu_text, theme.text, false, false, attention, hint)
+    b.rect = Rect { x, y, w: box_width(p, theme, ICON_CPU, cpu_text, 70.0, false), h: 26.0 }
+    b
+}
+
+priv fn memory_button(p: Painter, theme: Theme, d: SystemData, x: f64, y: f64) -> ButtonBox needs { UiC } {
+    let mem_text = opt_percent(d, d.memory_percent)
+    let hint = if d.available { "Memory · ${gib(d.memory_used)} / ${gib(d.memory_total)}\nClick for htop · right-click for hardware" } else { "Memory stats unavailable" }
+    let attention = d.available && (d.memory_percent ?? 0u8) >= 90u8
+    let b = make_button(HIT_MEM, 0, ICON_MEM, mem_text, theme.text, false, false, attention, hint)
+    b.rect = Rect { x, y, w: box_width(p, theme, ICON_MEM, mem_text, 70.0, false), h: 26.0 }
+    b
+}
+
+priv fn disk_button(p: Painter, theme: Theme, d: SystemData, x: f64, y: f64) -> ButtonBox needs { UiC } {
+    let disk_text = opt_percent(d, d.disk_percent)
+    let hint = if d.available { "Root filesystem · ${gib(d.disk_free)} free\nClick for disk usage" } else { "Disk stats unavailable" }
+    let attention = d.available && (d.disk_percent ?? 0u8) >= 90u8
+    let b = make_button(HIT_DISK, 0, ICON_DISK, disk_text, theme.text, false, false, attention, hint)
+    b.rect = Rect { x, y, w: box_width(p, theme, ICON_DISK, disk_text, 70.0, false), h: 26.0 }
+    b
+}
+
+priv fn summary_button(p: Painter, theme: Theme, d: SystemData, x: f64, y: f64) -> ButtonBox needs { UiC } {
+    let cpu_text = opt_percent(d, d.cpu)
+    let mem_text = opt_percent(d, d.memory_percent)
+    let disk_text = opt_percent(d, d.disk_percent)
+    let hint = if d.available {
+        "CPU $cpu_text\nMemory $mem_text\nDisk $disk_text\nClick for htop · right-click for hardware"
+    } else { "System stats unavailable" }
+    let b = make_button(HIT_SUMMARY, 0, ICON_CPU, cpu_text, theme.text, false, false, false, hint)
+    b.rect = Rect { x, y, w: box_width(p, theme, ICON_CPU, cpu_text, 70.0, false), h: 26.0 }
+    b
+}
+
+priv fn timer_button(p: Painter, theme: Theme, w: WidgetsState, x: f64, y: f64) -> ButtonBox needs { UiC } {
+    let timer_text = widgets.countdown(w)
+    let hint = if w.on_break { "Break timer" } else { "Focus timer" }
+    let bw = box_width(p, theme, "", timer_text, 0.0, false)
+    let b = make_button(HIT_TIMER, 0, "", timer_text, theme.text, false, false, false, hint)
+    b.rect = Rect { x, y, w: bw, h: 26.0 }
+    b
+}
+
+priv fn media_button(p: Painter, theme: Theme, w: WidgetsState, x: f64, y: f64) -> ButtonBox needs { UiC } {
+    let media_prefix = if w.player is .Some(pl) {
+        if pl.is_playing { ICON_PAUSE } else { ICON_PLAY }
+    } else { "" }
+    let hint_title = if w.player is .Some(pl) { if pl.track_title.is_empty() { "Media" } else { pl.track_title } } else { "Media" }
+    let hint = "$hint_title\nClick for controls · right-click to play or pause"
+    let bw = box_width(p, theme, media_prefix, "", 0.0, false)
+    let b = make_button(HIT_MEDIA, 0, media_prefix, "", theme.text, false, false, false, hint)
+    b.rect = Rect { x, y, w: bw, h: 26.0 }
+    b
+}
+
+priv fn mic_button(p: Painter, theme: Theme, w: WidgetsState, x: f64, y: f64) -> ButtonBox needs { UiC } {
+    let mic_prefix = if w.mic_muted { ICON_MIC_OFF } else { ICON_MIC_ON }
+    let mic_text = if w.recording { "REC" } else { "" }
+    let bw = box_width(p, theme, mic_prefix, mic_text, 0.0, false)
+    let src = if w.mic_description.is_empty() { "Microphone" } else { w.mic_description }
+    let hint = "$src\nClick to ${if w.mic_muted { "unmute" } else { "mute" }}"
+    let b = make_button(HIT_MIC, 0, mic_prefix, mic_text, if w.mic_muted { theme.dim } else { theme.bright }, false, false, w.recording, hint)
+    b.rect = Rect { x, y, w: bw, h: 26.0 }
+    b
+}
+
+priv fn widgets_button(p: Painter, theme: Theme, widgets_open: bool, x: f64, y: f64) -> ButtonBox needs { UiC } {
+    let whint = if widgets_open { "" } else { "Widgets" }
+    let bw = box_width(p, theme, ICON_WIDGETS, "", 0.0, false)
+    let b = make_button(HIT_WIDGETS, 0, ICON_WIDGETS, "", theme.text, false, widgets_open, false, whint)
+    b.rect = Rect { x, y, w: bw, h: 26.0 }
+    b
+}
+
+priv fn audio_button(p: Painter, theme: Theme, d: SystemData, narrow: bool, audio_open: bool, x: f64, y: f64) -> ButtonBox needs { UiC } {
+    let audio_available = d.audio.available
+    let audio_prefix = if !audio_available { ICON_AUDIO_NONE } else if d.audio.muted { ICON_AUDIO_MUTED } else { ICON_AUDIO_ON }
+    let audio_text = if !audio_available { "—" } else if d.audio.muted { if narrow { "" } else { "muted" } } else {
+        let pct = std.f64.round(d.audio.volume * 100.0).to_i64()
+        "$pct%"
+    }
+    let audio_color = if !audio_available || d.audio.muted { theme.dim } else { theme.text }
+    let audio_w = box_width(p, theme, audio_prefix, audio_text, if narrow { 46.0 } else { 76.0 }, false)
+    let audio_descr = if d.audio.sink_description.is_empty() { "No audio output available" } else { d.audio.sink_description }
+    let audio_hint = if audio_open { "" } else if !audio_available { "No audio output available" } else { "${audio_descr}\nClick: mute · scroll: volume ±5%\nRight-click: audio settings" }
+    let b = make_button(HIT_AUDIO, 0, audio_prefix, audio_text, audio_color, false, audio_open, false, audio_hint)
+    b.rect = Rect { x, y, w: audio_w, h: 26.0 }
+    b
+}
+
+priv fn net_button(p: Painter, theme: Theme, d: SystemData, narrow: bool, x: f64, y: f64) -> ButtonBox needs { UiC } {
+    let connected = d.available && d.net_state == "connected"
+    let net_prefix = if connected { ICON_NET_ON } else { ICON_NET_OFF }
+    let net_text = if narrow { "" } else if !d.available { "unavailable" } else if connected { d.net_interface.clone() } else if d.net_state == "linked" { "no IP" } else if d.net_state == "unknown" { "unknown" } else { "offline" }
+    let net_color = if connected { theme.text } else { theme.dim }
+    let net_w = box_width(p, theme, net_prefix, net_text, 0.0, false)
+    let net_hint = if !d.available { "Network stats unavailable" } else {
+        let addrs = std.text.join(d.net_addresses, "\n")
+        let h = "${d.net_interface} · ${d.net_state}"
+        if !addrs.is_empty() { h.push("\n$addrs") }
+        h.push("\nClick to edit · right-click for traffic")
+        h
+    }
+    let b = make_button(HIT_NET, 0, net_prefix, net_text, net_color, false, false, false, net_hint)
+    b.rect = Rect { x, y, w: net_w, h: 26.0 }
+    b
+}
+
+priv fn tray_iw_of(t: TrayState) -> f64 {
+    let tray_size = tray.item_size(t)
+    if tray_size.w > 0.0 { tray_size.w } else { 30.0 }
+}
+
+priv fn tray_button(t: TrayState, theme: Theme, orig: u64, x: f64, y: f64) -> ButtonBox {
+    let item = t.items[orig]
+    let attention = item.status == .NeedsAttention
+    let hint = if !item.tooltip_title.is_empty() { item.tooltip_title.clone() } else if !item.title.is_empty() { item.title.clone() } else { item.id.clone() }
+    let tb = make_button(HIT_TRAY, orig, "", "", theme.text, false, false, attention, hint)
+    tb.rect = Rect { x, y, w: tray_iw_of(t), h: 26.0 }
+    tb
+}
+
+// ---------- Pure custom-layout geometry ----------
+
+priv const GEO_PAD: f64 = 6.0
+priv const GEO_GAP: f64 = 4.0
+priv const GEO_SECTION_GAP: f64 = 8.0
+
+@derive(Copy)
+priv struct GeoSlot {
+    w: f64
+    flex: bool
+}
+
+@derive(Copy)
+priv struct GeoPlace {
+    x: f64
+    w: f64
+    present: bool
+}
+
+priv struct GeoLayout {
+    left: Vec<GeoPlace>
+    center: Vec<GeoPlace>
+    right: Vec<GeoPlace>
+}
+
+priv fn geo_empty_places(n: u64) -> Vec<GeoPlace> {
+    let out: Vec<GeoPlace> = []
+    for _ in 0..n { out.push(GeoPlace { x: 0.0, w: 0.0, present: false }) }
+    out
+}
+
+priv fn geo_all_active(n: u64) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for _ in 0..n { out.push(true) }
+    out
+}
+
+priv fn geo_has_flex(slots: Vec<GeoSlot>, active: Vec<bool>) -> bool {
+    for i in 0..slots.len() {
+        if active[i] && slots[i].flex { return true }
+    }
+    false
+}
+
+priv fn geo_fixed_count(slots: Vec<GeoSlot>, active: Vec<bool>) -> u64 {
+    let n = 0u64
+    for i in 0..slots.len() {
+        if active[i] && !slots[i].flex { n += 1 }
+    }
+    n
+}
+
+priv fn geo_fixed_width(slots: Vec<GeoSlot>, active: Vec<bool>) -> f64 {
+    let w = 0.0
+    let n = 0u64
+    for i in 0..slots.len() {
+        if active[i] && !slots[i].flex {
+            if n > 0u64 { w += GEO_GAP }
+            w += slots[i].w
+            n += 1
+        }
+    }
+    w
+}
+
+priv fn geo_total_fixed(lw: f64, cw: f64, rw: f64, lc: u64, cc: u64, rc: u64) -> f64 {
+    let sections = 0u64
+    if lc > 0u64 { sections += 1 }
+    if cc > 0u64 { sections += 1 }
+    if rc > 0u64 { sections += 1 }
+    let gaps = if sections > 1u64 { (sections - 1u64).to_f64() * GEO_SECTION_GAP } else { 0.0 }
+    lw + cw + rw + gaps
+}
+
+priv fn geo_center_x(width: f64, pad: f64, left_w: f64, center_w: f64, right_w: f64) -> f64 {
+    let desired = (width - center_w) / 2.0
+    let min_x = if left_w > 0.0 { pad + left_w + GEO_SECTION_GAP } else { pad }
+    let max_x = if right_w > 0.0 { width - pad - right_w - GEO_SECTION_GAP - center_w } else { width - pad - center_w }
+    if max_x < min_x {
+        min_x
+    } else if desired < min_x {
+        min_x
+    } else if desired > max_x {
+        max_x
+    } else {
+        desired
+    }
+}
+
+priv fn geo_place_section(slots: Vec<GeoSlot>, active: Vec<bool>, start_x: f64, flex_w: f64) -> (Vec<GeoPlace>, f64) {
+    let out = geo_empty_places(slots.len())
+    let x = start_x
+    let placed = false
+    let used_flex = false
+    for i in 0..slots.len() {
+        if !active[i] { continue }
+        if slots[i].flex {
+            if used_flex || flex_w <= 0.0 { continue }
+            used_flex = true
+            if placed { x += GEO_GAP }
+            out[i] = GeoPlace { x, w: flex_w, present: true }
+            x += flex_w
+            placed = true
+        } else {
+            let w = slots[i].w
+            if w <= 0.0 { continue }
+            if placed { x += GEO_GAP }
+            out[i] = GeoPlace { x, w, present: true }
+            x += w
+            placed = true
+        }
+    }
+    (out, x - start_x)
+}
+
+priv fn geo_drop_last_fixed(slots: Vec<GeoSlot>, mut active: Vec<bool>) -> bool {
+    let dropped = false
+    let n = slots.len()
+    for j in 0..n {
+        let i = n - 1u64 - j
+        if !dropped && active[i] && !slots[i].flex {
+            active[i] = false
+            dropped = true
+        }
+    }
+    dropped
+}
+
+priv fn layout_geometry(width: f64, left: Vec<GeoSlot>, center: Vec<GeoSlot>, right: Vec<GeoSlot>) -> GeoLayout {
+    let pad = if width < GEO_PAD * 2.0 {
+        if width > 0.0 { width / 2.0 } else { 0.0 }
+    } else { GEO_PAD }
+    let inner_raw = width - pad * 2.0
+    let inner = if inner_raw > 0.0 { inner_raw } else { 0.0 }
+    let al = geo_all_active(left.len())
+    let ac = geo_all_active(center.len())
+    let ar = geo_all_active(right.len())
+    let lc = geo_fixed_count(left, al)
+    let cc = geo_fixed_count(center, ac)
+    let rc = geo_fixed_count(right, ar)
+
+    // Narrow bars shed widest-section trailing fixed items until the row fits.
+    loop {
+        let lw2 = geo_fixed_width(left, al)
+        let cw2 = geo_fixed_width(center, ac)
+        let rw2 = geo_fixed_width(right, ar)
+        if lc + cc + rc == 0u64 { break }
+        if geo_total_fixed(lw2, cw2, rw2, lc, cc, rc) <= inner + 0.0001 { break }
+        let pick = 0u64
+        let best = -1.0
+        if lc > 0u64 { pick = 1; best = lw2 }
+        if cc > 0u64 && cw2 > best { pick = 2; best = cw2 }
+        if rc > 0u64 && rw2 > best { pick = 3; best = rw2 }
+        if pick == 1u64 {
+            let _ = geo_drop_last_fixed(left, mut al)
+            lc -= 1u64
+        } else if pick == 2u64 {
+            let _ = geo_drop_last_fixed(center, mut ac)
+            cc -= 1u64
+        } else if pick == 3u64 {
+            let _ = geo_drop_last_fixed(right, mut ar)
+            rc -= 1u64
+        } else {
+            break
+        }
+    }
+    let lw = geo_fixed_width(left, al)
+    let cw = geo_fixed_width(center, ac)
+    let rw = geo_fixed_width(right, ar)
+    let lf = geo_has_flex(left, al)
+    let cf = geo_has_flex(center, ac)
+    let rf = geo_has_flex(right, ar)
+    let title_sec = if lf { 1u64 } else if cf { 2u64 } else if rf { 3u64 } else { 0u64 }
+
+    let left_out = geo_empty_places(left.len())
+    let center_out = geo_empty_places(center.len())
+    let right_out = geo_empty_places(right.len())
+
+    if title_sec == 1u64 {
+        let cx = geo_center_x(width, pad, lw, cw, rw)
+        let rx = width - pad - rw
+        let limit = if cc > 0u64 { cx - GEO_SECTION_GAP } else if rc > 0u64 { rx - GEO_SECTION_GAP } else { width - pad }
+        let avail = limit - pad
+        let avail = if avail > 0.0 { avail } else { 0.0 }
+        let extra = if lc > 0u64 { GEO_GAP } else { 0.0 }
+        let tw = avail - lw - extra
+        let tw = if tw > 0.0001 { tw } else { 0.0 }
+        let res = geo_place_section(left, al, pad, tw)
+        left_out = res.0
+        center_out = geo_place_section(center, ac, cx, 0.0).0
+        right_out = geo_place_section(right, ar, rx, 0.0).0
+    } else if title_sec == 2u64 {
+        left_out = geo_place_section(left, al, pad, 0.0).0
+        let rx = width - pad - rw
+        right_out = geo_place_section(right, ar, rx, 0.0).0
+        let span_start = if lc > 0u64 { pad + lw + GEO_SECTION_GAP } else { pad }
+        let span_end = if rc > 0u64 { rx - GEO_SECTION_GAP } else { width - pad }
+        let span_w = span_end - span_start
+        let span_w = if span_w > 0.0 { span_w } else { 0.0 }
+        let extra = if cc > 0u64 { GEO_GAP } else { 0.0 }
+        let tw = span_w - cw - extra
+        if tw > 0.0001 {
+            center_out = geo_place_section(center, ac, span_start, tw).0
+        } else {
+            let cx = geo_center_x(width, pad, lw, cw, rw)
+            center_out = geo_place_section(center, ac, cx, 0.0).0
+        }
+    } else if title_sec == 3u64 {
+        let cx = geo_center_x(width, pad, lw, cw, rw)
+        left_out = geo_place_section(left, al, pad, 0.0).0
+        center_out = geo_place_section(center, ac, cx, 0.0).0
+        let min_start = if cc > 0u64 { cx + cw + GEO_SECTION_GAP } else if lc > 0u64 { pad + lw + GEO_SECTION_GAP } else { pad }
+        let avail = (width - pad) - min_start
+        let avail = if avail > 0.0 { avail } else { 0.0 }
+        let extra = if rc > 0u64 { GEO_GAP } else { 0.0 }
+        let tw = avail - rw - extra
+        let tw = if tw > 0.0001 { tw } else { 0.0 }
+        let total_r = if tw > 0.0 { rw + tw + extra } else { rw }
+        let rx = width - pad - total_r
+        right_out = geo_place_section(right, ar, rx, tw).0
+    } else {
+        let cx = geo_center_x(width, pad, lw, cw, rw)
+        left_out = geo_place_section(left, al, pad, 0.0).0
+        center_out = geo_place_section(center, ac, cx, 0.0).0
+        right_out = geo_place_section(right, ar, width - pad - rw, 0.0).0
+    }
+
+    GeoLayout { left: left_out, center: center_out, right: right_out }
+}
+
+// ---------- Custom module construction ----------
+
+priv struct CustomModule {
+    kind: u32
+    flex: bool
+    width: f64
+    boxes: Vec<ButtonBox>
+    group_gap: f64
+}
+
+priv struct CustomPieces {
+    ws_boxes: Vec<ButtonBox>
+    title_rect: Rect
+    clock: ButtonBox
+    right_boxes: Vec<ButtonBox>
+    show_stats: bool
+    show_summary: bool
+}
+
+priv fn one_box(move b: ButtonBox) -> Vec<ButtonBox> {
+    let out: Vec<ButtonBox> = []
+    out.push(move b)
+    out
+}
+
+priv fn custom_build(id: str, p: Painter, theme: Theme, width: f64, height: f64, narrow: bool, btn_y: f64, d: SystemData, w: WidgetsState, t: TrayState, workspaces: Vec<HyprWorkspace>, cal: CalendarState, calendar_open: bool, audio_open: bool, widgets_open: bool, x: f64) -> Option<CustomModule> needs { UiC } {
+    if id == "title" {
+        return .Some(CustomModule {
+            kind: HIT_TITLE, flex: true, width: 0.0, boxes: [], group_gap: 0.0,
+        })
+    }
+    if id == "clock" {
+        let b = clock_button(p, theme, width, height, btn_y, narrow, cal, calendar_open)
+        b.rect.x = x
+        let bw = b.rect.w
+        return .Some(CustomModule { kind: HIT_CLOCK, flex: false, width: bw, boxes: one_box(move b), group_gap: 0.0 })
+    }
+    if id == "workspaces" {
+        let boxes: Vec<ButtonBox> = []
+        let cur = x
+        for ws in workspaces {
+            if ws.id < 0 { continue }
+            let b = workspace_button(p, theme, ws, cur, btn_y)
+            let bw = b.rect.w
+            boxes.push(b)
+            cur += bw + GEO_GAP
+        }
+        if boxes.len() == 0u64 { return .None }
+        let total = cur - x - GEO_GAP
+        return .Some(CustomModule { kind: HIT_WORKSPACE, flex: false, width: total, boxes, group_gap: GEO_GAP })
+    }
+    if id == "cpu" {
+        let b = cpu_button(p, theme, d, x, btn_y)
+        let bw = b.rect.w
+        return .Some(CustomModule { kind: HIT_CPU, flex: false, width: bw, boxes: one_box(move b), group_gap: 0.0 })
+    }
+    if id == "memory" {
+        let b = memory_button(p, theme, d, x, btn_y)
+        let bw = b.rect.w
+        return .Some(CustomModule { kind: HIT_MEM, flex: false, width: bw, boxes: one_box(move b), group_gap: 0.0 })
+    }
+    if id == "disk" {
+        let b = disk_button(p, theme, d, x, btn_y)
+        let bw = b.rect.w
+        return .Some(CustomModule { kind: HIT_DISK, flex: false, width: bw, boxes: one_box(move b), group_gap: 0.0 })
+    }
+    if id == "summary" {
+        let b = summary_button(p, theme, d, x, btn_y)
+        let bw = b.rect.w
+        return .Some(CustomModule { kind: HIT_SUMMARY, flex: false, width: bw, boxes: one_box(move b), group_gap: 0.0 })
+    }
+    if id == "timer" {
+        if !widgets.timer_running(w) { return .None }
+        let b = timer_button(p, theme, w, x, btn_y)
+        let bw = b.rect.w
+        return .Some(CustomModule { kind: HIT_TIMER, flex: false, width: bw, boxes: one_box(move b), group_gap: 0.0 })
+    }
+    if id == "media" {
+        if w.player is .None { return .None }
+        let b = media_button(p, theme, w, x, btn_y)
+        let bw = b.rect.w
+        return .Some(CustomModule { kind: HIT_MEDIA, flex: false, width: bw, boxes: one_box(move b), group_gap: 0.0 })
+    }
+    if id == "microphone" {
+        if !w.mic_available { return .None }
+        let b = mic_button(p, theme, w, x, btn_y)
+        let bw = b.rect.w
+        return .Some(CustomModule { kind: HIT_MIC, flex: false, width: bw, boxes: one_box(move b), group_gap: 0.0 })
+    }
+    if id == "widgets" {
+        let b = widgets_button(p, theme, widgets_open, x, btn_y)
+        let bw = b.rect.w
+        return .Some(CustomModule { kind: HIT_WIDGETS, flex: false, width: bw, boxes: one_box(move b), group_gap: 0.0 })
+    }
+    if id == "audio" {
+        let b = audio_button(p, theme, d, narrow, audio_open, x, btn_y)
+        let bw = b.rect.w
+        return .Some(CustomModule { kind: HIT_AUDIO, flex: false, width: bw, boxes: one_box(move b), group_gap: 0.0 })
+    }
+    if id == "network" {
+        let b = net_button(p, theme, d, narrow, x, btn_y)
+        let bw = b.rect.w
+        return .Some(CustomModule { kind: HIT_NET, flex: false, width: bw, boxes: one_box(move b), group_gap: 0.0 })
+    }
+    if id == "tray" {
+        let idxs: Vec<u64> = []
+        for i in 0..t.items.len() {
+            if t.items[i].status != .Passive { idxs.push(i) }
+        }
+        if idxs.len() == 0u64 { return .None }
+        let boxes: Vec<ButtonBox> = []
+        let cur = x
+        for j in 0..idxs.len() {
+            let b = tray_button(t, theme, idxs[j], cur, btn_y)
+            let bw = b.rect.w
+            boxes.push(b)
+            cur += bw + 2.0
+        }
+        let total = cur - x - 2.0
+        return .Some(CustomModule { kind: HIT_TRAY, flex: false, width: total, boxes, group_gap: 2.0 })
+    }
+    if id == "divider" {
+        let b = divider_button(theme)
+        b.rect.x = x
+        b.rect.y = (height - 14.0) / 2.0
+        return .Some(CustomModule { kind: HIT_DIVIDER, flex: false, width: 1.0, boxes: one_box(move b), group_gap: 0.0 })
+    }
+    .None
+}
+
+priv fn clone_button(b: ButtonBox) -> ButtonBox {
+    ButtonBox {
+        kind: b.kind, index: b.index, rect: b.rect,
+        prefix: b.prefix.clone(), text: b.text.clone(), text_color: b.text_color,
+        bold: b.bold, selected: b.selected, attention: b.attention,
+        hint: b.hint.clone(), active: b.active, focused: b.focused,
+    }
+}
+
+priv fn custom_place_module(m: CustomModule, placed_x: f64, placed_w: f64, height: f64, mut pieces: CustomPieces) {
+    if m.kind == HIT_TITLE {
+        pieces.title_rect = Rect { x: placed_x, y: 0.0, w: placed_w, h: height }
+        return
+    }
+    if m.kind == HIT_CLOCK {
+        if m.boxes.len() > 0u64 {
+            let b = clone_button(m.boxes[0])
+            b.rect.x += placed_x
+            pieces.clock = b
+        }
+        return
+    }
+    if m.kind == HIT_WORKSPACE {
+        for i in 0..m.boxes.len() {
+            let b = clone_button(m.boxes[i])
+            b.rect.x += placed_x
+            pieces.ws_boxes.push(move b)
+        }
+        return
+    }
+    if m.kind == HIT_CPU || m.kind == HIT_MEM || m.kind == HIT_DISK {
+        pieces.show_stats = true
+    }
+    if m.kind == HIT_SUMMARY { pieces.show_summary = true }
+    for i in 0..m.boxes.len() {
+        let b = clone_button(m.boxes[i])
+        b.rect.x += placed_x
+        pieces.right_boxes.push(move b)
+    }
+}
+
+priv fn custom_slots(mods: Vec<CustomModule>) -> Vec<GeoSlot> {
+    let out: Vec<GeoSlot> = []
+    for m in mods { out.push(GeoSlot { w: m.width, flex: m.flex }) }
+    out
+}
+
+priv fn layout_build_custom(p: Painter, theme: Theme, width: f64, height: f64, d: SystemData, w: WidgetsState, t: TrayState, workspaces: Vec<HyprWorkspace>, title_text: str, cal: CalendarState, calendar_open: bool, audio_open: bool, widgets_open: bool, narrow: bool, btn_y: f64, cfg: LayoutConfig) -> BarLayout needs { UiC } {
+    let left_mods: Vec<CustomModule> = []
+    let center_mods: Vec<CustomModule> = []
+    let right_mods: Vec<CustomModule> = []
+    let seen: Vec<str> = []
+    for id in cfg.left {
+        if id != "divider" {
+            if seen.contains(id) { continue }
+            seen.push(id.clone())
+        }
+        if custom_build(id, p, theme, width, height, narrow, btn_y, d, w, t, workspaces, cal, calendar_open, audio_open, widgets_open, 0.0) is .Some(m) {
+            left_mods.push(m)
+        }
+    }
+    for id in cfg.center {
+        if id != "divider" {
+            if seen.contains(id) { continue }
+            seen.push(id.clone())
+        }
+        if custom_build(id, p, theme, width, height, narrow, btn_y, d, w, t, workspaces, cal, calendar_open, audio_open, widgets_open, 0.0) is .Some(m) {
+            center_mods.push(m)
+        }
+    }
+    for id in cfg.right {
+        if id != "divider" {
+            if seen.contains(id) { continue }
+            seen.push(id.clone())
+        }
+        if custom_build(id, p, theme, width, height, narrow, btn_y, d, w, t, workspaces, cal, calendar_open, audio_open, widgets_open, 0.0) is .Some(m) {
+            right_mods.push(m)
+        }
+    }
+    let geo = layout_geometry(width, custom_slots(left_mods), custom_slots(center_mods), custom_slots(right_mods))
+    let hidden_clock = ButtonBox {
+        kind: HIT_CLOCK, index: 0, rect: Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+        prefix: "", text: "", text_color: theme.bright, bold: false,
+        selected: false, attention: false, hint: "", active: false, focused: false,
+    }
+    let pieces = CustomPieces {
+        ws_boxes: [],
+        title_rect: Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+        clock: hidden_clock,
+        right_boxes: [],
+        show_stats: false,
+        show_summary: false,
+    }
+    for i in 0..left_mods.len() {
+        if geo.left[i].present {
+            custom_place_module(left_mods[i], geo.left[i].x, geo.left[i].w, height, mut pieces)
+        }
+    }
+    for i in 0..center_mods.len() {
+        if geo.center[i].present {
+            custom_place_module(center_mods[i], geo.center[i].x, geo.center[i].w, height, mut pieces)
+        }
+    }
+    for i in 0..right_mods.len() {
+        if geo.right[i].present {
+            custom_place_module(right_mods[i], geo.right[i].x, geo.right[i].w, height, mut pieces)
+        }
+    }
+    BarLayout {
+        width, height,
+        workspace_boxes: pieces.ws_boxes,
+        title_rect: pieces.title_rect,
+        title_text: title_text.clone(),
+        clock: pieces.clock,
+        right_boxes: pieces.right_boxes,
+        compact: width < 1200.0,
+        narrow,
+        show_stats: pieces.show_stats,
+        show_summary: pieces.show_summary,
+    }
+}
+
+fn layout.build(p: Painter, theme: Theme, width: f64, height: f64, d: SystemData, w: WidgetsState, t: TrayState, workspaces: Vec<HyprWorkspace>, focused_monitor: str, title_text: str, cal: CalendarState, calendar_open: bool, audio_open: bool, widgets_open: bool, custom: Option<LayoutConfig>) -> BarLayout needs { UiC } {
+    let compact = width < 1200.0
+    let narrow = width < 900.0
+    let btn_y = (height - 26.0) / 2.0
+    let _ = focused_monitor
+    if custom is .Some(cfg) {
+        return layout_build_custom(p, theme, width, height, d, w, t, workspaces, title_text, cal, calendar_open, audio_open, widgets_open, narrow, btn_y, cfg)
+    }
+
+    // Clock first: it stays centered and controls the side budgets.
+    let clock_btn = clock_button(p, theme, width, height, btn_y, narrow, cal, calendar_open)
+    let cw = clock_btn.rect.w
+    let clock_x = clock_btn.rect.x
+
+    // Left row: workspaces then title fill.
+    let left_x = 6.0
+    let left_w = if clock_x - 18.0 > 0.0 { clock_x - 18.0 } else { 0.0 }
+    let ws_boxes: Vec<ButtonBox> = []
+    let wx = left_x
+    for ws in workspaces {
+        if ws.id < 0 { continue }
+        let b = workspace_button(p, theme, ws, wx, btn_y)
+        let bw = b.rect.w
+        if wx + bw > left_x + left_w { break }
+        ws_boxes.push(move b)
+        wx += bw + 4.0
+    }
+    let used_ws = if ws_boxes.len() == 0 { 0.0 } else { wx - 4.0 - left_x }
+    let title_x = left_x + used_ws + (if used_ws > 0.0 { 12.0 } else { 0.0 })
+    let title_right = left_x + left_w
+    let title_w = if title_right > title_x { title_right - title_x } else { 0.0 }
+    let title_rect = Rect { x: title_x, y: 0.0, w: title_w, h: height }
+
+    // Right side widths.
+    let tray_size = tray.item_size(t)
+    let tray_iw = if tray_size.w > 0.0 { tray_size.w } else { 30.0 }
+    let tray_indices: Vec<u64> = []
+    for i in 0..t.items.len() {
+        if t.items[i].status != .Passive { tray_indices.push(i) }
+    }
+    let tray_count = tray_indices.len()
+    let tray_w = if tray_count > 0 { tray_count.to_f64() * tray_iw + (tray_count - 1).to_f64() * 2.0 } else { 0.0 }
+
+    // Tools widths.
+    let timer_visible = widgets.timer_running(w) && !narrow
+    let media_visible = w.player is .Some(_) && !narrow
+    let mic_visible = w.mic_available
+    let timer_text = widgets.countdown(w)
+    let timer_w = if timer_visible { box_width(p, theme, "", timer_text, 0.0, false) } else { 0.0 }
+    let media_prefix = if w.player is .Some(pl) {
+        if pl.is_playing { ICON_PAUSE } else { ICON_PLAY }
+    } else { "" }
+    let media_w = if media_visible { box_width(p, theme, media_prefix, "", 0.0, false) } else { 0.0 }
+    let mic_prefix = if w.mic_muted { ICON_MIC_OFF } else { ICON_MIC_ON }
+    let mic_text = if w.recording { "REC" } else { "" }
+    let mic_w = if mic_visible { box_width(p, theme, mic_prefix, mic_text, 0.0, false) } else { 0.0 }
+    let widgets_w = box_width(p, theme, ICON_WIDGETS, "", 0.0, false)
+    let tools_count: u64 = 1
+    let tools_w = widgets_w
+    if timer_visible { tools_count += 1; tools_w += timer_w }
+    if media_visible { tools_count += 1; tools_w += media_w }
+    if mic_visible { tools_count += 1; tools_w += mic_w }
+    if tools_count > 1 { tools_w += (tools_count - 1).to_f64() * 2.0 }
+
+    // Audio and network boxes are built once; their widths drive the side budget.
+    let ab = audio_button(p, theme, d, narrow, audio_open, 0.0, btn_y)
+    let audio_w = ab.rect.w
+    let nb = net_button(p, theme, d, narrow, 0.0, btn_y)
+    let net_w = nb.rect.w
+
+    let essentials = audio_w + net_w + tray_w + tools_w + 38.0
+    let budget_raw = (width - cw) / 2.0 - 18.0
+    let budget = if budget_raw > 0.0 { budget_raw } else { 0.0 }
+    let show_stats = !compact && budget >= essentials + 224.0
+    let show_summary = !show_stats && !narrow && budget >= essentials + 74.0
+
+    // Stats/summary boxes.
+    let pre: Vec<ButtonBox> = []
+    if show_stats {
+        pre.push(cpu_button(p, theme, d, 0.0, btn_y))
+        pre.push(memory_button(p, theme, d, 0.0, btn_y))
+        pre.push(disk_button(p, theme, d, 0.0, btn_y))
+    }
+    if show_summary {
+        pre.push(summary_button(p, theme, d, 0.0, btn_y))
+    }
+    if show_stats || show_summary {
+        pre.push(divider_button(theme))
+    }
+
+    // We'll place all right children now. First collect non-group children with widths, then tools group,
+    // audio, network, second divider and tray group.
+    let stats_count = pre.len()
+    let second_divider = tray_count > 0
+    let child_count: u64 = stats_count + 1 + 1 + 1
+    if second_divider { child_count += 1 }
+    if tray_count > 0 { child_count += 1 }
+    let total = 0.0
+    for i in 0..pre.len() { total += pre[i].rect.w }
+    total += tools_w + audio_w + net_w
+    if second_divider { total += 1.0 }
+    if tray_count > 0 { total += tray_w }
+    total += (child_count - 1).to_f64() * 4.0
+
+    let rboxes: Vec<ButtonBox> = []
+    let x = width - 6.0 - total
+    let placed: u64 = 0
+    for i in 0..pre.len() {
+        let b = pre[i].clone()
+        if b.kind == HIT_DIVIDER {
+            b.rect.x = x
+            b.rect.y = (height - 14.0) / 2.0
+            b.rect.h = 14.0
+        } else {
+            b.rect.x = x
+            b.rect.y = btn_y
+            b.rect.h = 26.0
+        }
+        rboxes.push(b)
+        x += pre[i].rect.w
+        placed += 1
+        if placed < child_count { x += 4.0 }
+    }
+
+    // Tools group (timer, media, mic, widgets; spacing 2).
+    let tools_start = x
+    let tx = tools_start
+    if timer_visible {
+        rboxes.push(timer_button(p, theme, w, tx, btn_y))
+        tx += timer_w + 2.0
+    }
+    if media_visible {
+        rboxes.push(media_button(p, theme, w, tx, btn_y))
+        tx += media_w + 2.0
+    }
+    if mic_visible {
+        rboxes.push(mic_button(p, theme, w, tx, btn_y))
+        tx += mic_w + 2.0
+    }
+    let wb = widgets_button(p, theme, widgets_open, tx, btn_y)
+    rboxes.push(wb)
+    tx += widgets_w
+    let _ = tx
+    x += tools_w
+    placed += 1
+    if placed < child_count { x += 4.0 }
+
+    // Audio button.
+    ab.rect = Rect { x: x, y: btn_y, w: audio_w, h: 26.0 }
+    rboxes.push(move ab)
+    x += audio_w
+    placed += 1
+    if placed < child_count { x += 4.0 }
+
+    // Network button.
+    nb.rect = Rect { x: x, y: btn_y, w: net_w, h: 26.0 }
+    rboxes.push(move nb)
+    x += net_w
+    placed += 1
+    if placed < child_count { x += 4.0 }
+
+    if second_divider {
+        let div = divider_button(theme)
+        div.rect = Rect { x: x, y: (height - 14.0) / 2.0, w: 1.0, h: 14.0 }
+        rboxes.push(div)
+        x += 1.0
+        placed += 1
+        if placed < child_count { x += 4.0 }
+    }
+
+    if tray_count > 0 {
+        let ty = x
+        for j in 0..tray_indices.len() {
+            let orig = tray_indices[j]
+            let tb = tray_button(t, theme, orig, ty, btn_y)
+            rboxes.push(tb)
+            ty += tray_iw + 2.0
+        }
+        x = ty
+    }
+
+    BarLayout {
+        width, height,
+        workspace_boxes: ws_boxes,
+        title_rect,
+        title_text: title_text.clone(),
+        clock: clock_btn,
+        right_boxes: rboxes,
+        compact, narrow, show_stats, show_summary,
+    }
+}
+
+pub fn layout.hit(l: BarLayout, x: f64, y: f64) -> Option<HitResult> {
+    for i in 0..l.workspace_boxes.len() {
+        let b = l.workspace_boxes[i]
+        if in_rect(b.rect, x, y) {
+            return .Some(HitResult { kind: b.kind, index: b.index, rect: b.rect })
+        }
+    }
+    if in_rect(l.clock.rect, x, y) {
+        return .Some(HitResult { kind: l.clock.kind, index: l.clock.index, rect: l.clock.rect })
+    }
+    for i in 0..l.right_boxes.len() {
+        let b = l.right_boxes[i]
+        if b.kind != HIT_DIVIDER && in_rect(b.rect, x, y) {
+            return .Some(HitResult { kind: b.kind, index: b.index, rect: b.rect })
+        }
+    }
+    if l.title_rect.w > 0.0 && in_rect(l.title_rect, x, y) {
+        return .Some(HitResult { kind: HIT_TITLE, index: 0, rect: l.title_rect })
+    }
+    .None
+}
+
+fn in_rect(r: Rect, x: f64, y: f64) -> bool {
+    x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+}
+
+pub fn layout.find(l: BarLayout, kind: u32) -> Option<Rect> {
+    if kind == HIT_CLOCK {
+        if l.clock.rect.w > 0.0 && l.clock.rect.h > 0.0 { return .Some(l.clock.rect) }
+        return .None
+    }
+    for i in 0..l.right_boxes.len() {
+        if l.right_boxes[i].kind == kind { return .Some(l.right_boxes[i].rect) }
+    }
+    .None
+}
+
+pub fn layout.find_index(l: BarLayout, kind: u32, index: u64) -> Option<Rect> {
+    for i in 0..l.workspace_boxes.len() {
+        let b = l.workspace_boxes[i]
+        if b.kind == kind && b.index == index { return .Some(b.rect) }
+    }
+    for i in 0..l.right_boxes.len() {
+        let b = l.right_boxes[i]
+        if b.kind == kind && b.index == index { return .Some(b.rect) }
+    }
+    .None
+}
+
+pub fn layout.find_hint(l: BarLayout, kind: u32, index: u64) -> str {
+    for i in 0..l.workspace_boxes.len() {
+        let b = l.workspace_boxes[i]
+        if b.kind == kind && b.index == index { return b.hint.clone() }
+    }
+    if l.clock.rect.w > 0.0 && l.clock.rect.h > 0.0 && l.clock.kind == kind { return l.clock.hint.clone() }
+    for i in 0..l.right_boxes.len() {
+        let b = l.right_boxes[i]
+        if b.kind == kind && b.index == index { return b.hint.clone() }
+    }
+    ""
+}
+
+pub fn layout.draw(p: Painter, l: BarLayout, theme: Theme, t: TrayState, hover_kind: u32, hover_index: u64, hover_rect: Rect, now_ms: i64) needs { UiC } {
+    ui.rect(p, 0.0, 0.0, l.width, l.height, theme.background)
+    ui.border(p, 0.0, 0.0, l.width, l.height, theme.border, 1.0)
+    let lh = ui.line_height(p, theme, theme.font_size, false)
+
+    for i in 0..l.workspace_boxes.len() {
+        let b = l.workspace_boxes[i]
+        let hovered = hover_kind == b.kind && hover_index == b.index
+        draw_button_box(p, theme, b, hovered, lh)
+        if b.active {
+            let cx = b.rect.x + b.rect.w / 2.0
+            let cy = b.rect.y + b.rect.h - 1.0
+            ui.rect(p, cx - 8.0, cy, 16.0, 1.0, if b.focused { theme.bright } else { theme.dim })
+        }
+    }
+
+    if l.title_rect.w > 0.0 && !l.title_text.is_empty() {
+        ui.clip(p, l.title_rect.x, l.title_rect.y, l.title_rect.w, l.title_rect.h)
+        let ty = l.title_rect.y + (l.title_rect.h - lh) / 2.0
+        ui.text_elide(p, theme, l.title_rect.x, ty, l.title_rect.w, l.title_text, theme.font_size, theme.secondary, false, false)
+        ui.unclip(p)
+    }
+
+    if l.clock.rect.w > 0.0 && l.clock.rect.h > 0.0 {
+        let clock_hovered = hover_kind == HIT_CLOCK
+        draw_button_box(p, theme, l.clock, clock_hovered, lh)
+    }
+
+    for i in 0..l.right_boxes.len() {
+        let b = l.right_boxes[i]
+        if b.kind == HIT_DIVIDER {
+            ui.rect(p, b.rect.x, b.rect.y, b.rect.w, b.rect.h, theme.border)
+            continue
+        }
+        let hovered = hover_kind == b.kind && hover_index == b.index
+        if b.kind == HIT_TRAY {
+            draw_button_bg(p, theme, b, hovered)
+            tray.draw_item(p, t, b.index, theme, b.rect, hovered)
+        } else {
+            draw_button_box(p, theme, b, hovered, lh)
+        }
+    }
+    let _ = hover_rect
+    let _ = now_ms
+}
+
+priv fn draw_button_bg(p: Painter, theme: Theme, b: ButtonBox, hovered: bool) needs { UiC } {
+    if b.attention {
+        ui.rect(p, b.rect.x, b.rect.y, b.rect.w, b.rect.h, theme.attention)
+    } else if b.selected {
+        ui.rect(p, b.rect.x, b.rect.y, b.rect.w, b.rect.h, theme.selected)
+    } else if hovered {
+        ui.rect(p, b.rect.x, b.rect.y, b.rect.w, b.rect.h, theme.hover)
+    }
+}
+
+priv fn draw_button_box(p: Painter, theme: Theme, b: ButtonBox, hovered: bool, lh: f64) needs { UiC } {
+    draw_button_bg(p, theme, b, hovered)
+    let pw = icon_width(p, theme, b.prefix)
+    let tw = text_width_of(p, theme, b.text, b.bold)
+    let label_w = if pw > 0.0 && tw > 0.0 { pw + 7.0 + tw } else { pw + tw }
+    let lx = b.rect.x + (b.rect.w - label_w) / 2.0
+    let ty = b.rect.y + (b.rect.h - lh) / 2.0
+    let x = lx
+    if pw > 0.0 {
+        let symbol_color = if b.text_color == theme.dim { theme.dim } else { theme.secondary }
+        let _ = ui.text(p, theme, x, ty, b.prefix, theme.font_size, symbol_color, true, false)
+        x += pw
+        if tw > 0.0 { x += 7.0 }
+    }
+    if tw > 0.0 {
+        let _ = ui.text(p, theme, x, ty, b.text, theme.font_size, b.text_color, false, b.bold)
+    }
+}
+
+pub fn layout.tooltip_size(p: Painter, theme: Theme, hint: str) -> Size needs { UiC } {
+    if hint.is_empty() { return Size { w: 0.0, h: 0.0 } }
+    let lines = hint.split("\n")
+    let natural = 0.0
+    for ln in lines {
+        let w = ui.text_width(p, theme, ln, theme.font_size, false, false)
+        if w > natural { natural = w }
+    }
+    let text_w = if natural > 456.0 { 456.0 } else { natural }
+    let content_w = if text_w < 1.0 { 1.0 } else { text_w }
+    let h = ui.wrap_height(p, theme, content_w, hint, theme.font_size, false)
+    Size { w: content_w + 24.0, h: h + 18.0 }
+}
+
+pub fn layout.draw_tooltip(p: Painter, theme: Theme, hint: str, size: Size) needs { UiC } {
+    ui.rect(p, 0.0, 0.0, size.w, size.h, theme.popup)
+    ui.border(p, 0.0, 0.0, size.w, size.h, theme.border, 1.0)
+    let _ = ui.text_wrap(p, theme, 12.0, 9.0, size.w - 24.0, hint, theme.font_size, theme.text, false)
+}

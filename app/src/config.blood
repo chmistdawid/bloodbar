@@ -1,0 +1,408 @@
+/// JSON configuration with live reload.
+namespace bloodbar
+
+priv const CONFIG_DEFAULT_RELOAD_MS: i64 = 500
+
+pub struct LayoutConfig {
+    pub left: Vec<str>
+    pub center: Vec<str>
+    pub right: Vec<str>
+}
+
+pub struct Config {
+    pub theme: Theme
+    pub layout: Option<LayoutConfig>
+    pub widget_menu: Option<Vec<str>>
+    pub path: str
+    pub socket_path: str
+    pub socket_base: str
+    pub socket_locked: bool
+    pub reload_ms: i64
+    pub last_mtime: i64
+    pub last_size: u64
+    pub last_check_ms: i64
+    pub loaded: bool
+    pub file_present: bool
+    pub error_reported: bool
+}
+
+pub fn config.default_socket() -> str needs { std.sys.Env } {
+    let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
+    "${runtime}/bloodbar.sock"
+}
+
+pub fn config.resolve_socket(cli_socket: str, file_socket: str) -> str needs { std.sys.Env } {
+    if !cli_socket.is_empty() { return cli_socket.clone() }
+    let env_socket = std.sys.Env.var("BLOODBAR_IPC") ?? ""
+    if !env_socket.is_empty() { return env_socket.clone() }
+    if !file_socket.is_empty() { return file_socket.clone() }
+    config.default_socket()
+}
+
+pub fn config.resolve_path(explicit: str) -> str needs { std.sys.Env } {
+    if !explicit.is_empty() { return explicit.clone() }
+    let env_path = std.sys.Env.var("BLOODBAR_CONFIG") ?? ""
+    if !env_path.is_empty() { return env_path.clone() }
+    let base = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if !base.is_empty() { return "${base}/bloodbar/config.json" }
+    let home = std.sys.Env.var("HOME") ?? ""
+    "${home}/.config/bloodbar/config.json"
+}
+
+pub fn config.init(path: str, socket_override: str) -> Config needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let env_socket = std.sys.Env.var("BLOODBAR_IPC") ?? ""
+    let socket_locked = !socket_override.is_empty() || !env_socket.is_empty()
+    let socket = config.resolve_socket(socket_override, "")
+    let cfg = Config {
+        theme: theme.default(),
+        layout: .None,
+        widget_menu: .None,
+        path: path.clone(),
+        socket_path: socket.clone(),
+        socket_base: socket,
+        socket_locked,
+        reload_ms: CONFIG_DEFAULT_RELOAD_MS,
+        last_mtime: -1,
+        last_size: 0,
+        last_check_ms: 0,
+        loaded: false,
+        file_present: false,
+        error_reported: false,
+    }
+    config.load_file(mut cfg, true)
+    cfg
+}
+
+pub fn config.tick(mut cfg: Config, now_ms: i64) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if now_ms - cfg.last_check_ms < cfg.reload_ms { return false }
+    cfg.last_check_ms = now_ms
+    let stat = try { std.sys.Fs.stat(cfg.path)? } catch { std.sys.IoError { .. } => return false }
+    // Missing file keeps last good config (stat fails). Unchanged files, including
+    // an invalid initial file, are not reread until their stat changes.
+    if stat.modified.ns == cfg.last_mtime && stat.len == cfg.last_size { return false }
+    config.load_file_checked(mut cfg, true)
+}
+
+pub fn config.load_file(mut cfg: Config, announce_errors: bool) needs { std.sys.Fs, std.sys.Stdio } {
+    let _ = config.load_file_checked(mut cfg, announce_errors)
+}
+
+priv fn config.load_file_checked(mut cfg: Config, announce_errors: bool) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let stat = try { std.sys.Fs.stat(cfg.path)? } catch { std.sys.IoError { .. } => {
+        cfg.file_present = false
+        return false
+    } }
+    cfg.last_mtime = stat.modified.ns
+    cfg.last_size = stat.len
+    let text = try { std.sys.Fs.read_text(cfg.path)? } catch { std.sys.IoError { .. } => return false, std.Malformed { .. } => return false }
+    let next_socket = cfg.socket_base.clone()
+    let ok = try {
+        let parsed = config.parse(text, theme.default(), CONFIG_DEFAULT_RELOAD_MS, next_socket)?
+        cfg.theme = parsed.theme
+        cfg.layout = parsed.layout
+        cfg.widget_menu = parsed.widget_menu
+        cfg.reload_ms = parsed.reload_ms
+        cfg.socket_path = if cfg.socket_locked { cfg.socket_base.clone() } else { parsed.socket_path }
+        true
+    } catch { std.json.Bad { .. } => false, std.Malformed { .. } => false }
+    if ok {
+        cfg.file_present = true
+        cfg.loaded = true
+        cfg.error_reported = false
+    } else if announce_errors && !cfg.error_reported {
+        cfg.error_reported = true
+        std.sys.Stdio.eprintln("bloodbar: invalid config ${cfg.path}; keeping previous settings")
+    }
+    ok
+}
+
+pub struct ParsedConfig {
+    pub theme: Theme
+    pub layout: Option<LayoutConfig>
+    pub widget_menu: Option<Vec<str>>
+    pub reload_ms: i64
+    pub socket_path: str
+}
+
+pub fn config.parse(text: str, base: Theme, reload_ms: i64, socket_path: str) -> ParsedConfig fails { std.json.Bad, std.Malformed } {
+    let bytes = std.bytes.of_str(text)
+    let stream = std.json.Cursor.new(bytes.view_of())
+    let .Some(root) = stream.next_doc()? else { fail std.Malformed { at: 0 } }
+    if root.kind()? != .Object { fail std.Malformed { at: 0 } }
+    let extra = stream.next_doc()?
+    if extra.is_some() { fail std.Malformed { at: 0 } }
+    let theme = config.read_theme(root, base)?
+    let reload = match root.opt_i64("reloadMs")? { .Some(v) => v, .None => reload_ms }
+    let socket = match root.opt_str("ipcSocket")? {
+        .Some(v) => if v.is_empty() { socket_path.clone() } else { v.clone() },
+        .None => socket_path.clone(),
+    }
+    let layout = config.read_layout(root)?
+    let widget_menu = config.read_widget_menu(root)?
+    ParsedConfig {
+        theme,
+        layout,
+        widget_menu,
+        reload_ms: if reload < 50 { 50 } else { reload },
+        socket_path: socket,
+    }
+}
+
+priv fn config.valid_layout_id(id: str) -> bool {
+    id == "workspaces" || id == "title" || id == "clock" ||
+        id == "cpu" || id == "memory" || id == "disk" || id == "summary" ||
+        id == "timer" || id == "media" || id == "microphone" || id == "widgets" ||
+        id == "audio" || id == "network" || id == "tray" || id == "divider"
+}
+
+priv fn config.valid_menu_label(label: str) -> bool {
+    label == "Hardware" || label == "Network" || label == "Media" ||
+        label == "Focus timer" || label == "Microphone" || label == "Clipboard" ||
+        label == "Notifications"
+}
+
+priv fn config.read_layout(root: std.json.Cursor) -> Option<LayoutConfig> fails { std.json.Bad, std.Malformed } {
+    let .Some(sub) = root.get_field("layout")? else { return .None }
+    if sub.kind()? != .Object { fail std.Malformed { at: 0 } }
+    let left: Vec<str> = []
+    let center: Vec<str> = []
+    let right: Vec<str> = []
+    let seen: Vec<str> = []
+    let has_left = false
+    let has_center = false
+    let has_right = false
+    let it = sub
+    loop {
+        let next = it.next_field()?
+        if next is .Some(field) {
+            let key = field.key_str()?
+            if key == "left" {
+                if has_left { fail std.Malformed { at: 0 } }
+                has_left = true
+                left = config.read_layout_ids(field.value, mut seen)?
+            } else if key == "center" {
+                if has_center { fail std.Malformed { at: 0 } }
+                has_center = true
+                center = config.read_layout_ids(field.value, mut seen)?
+            } else if key == "right" {
+                if has_right { fail std.Malformed { at: 0 } }
+                has_right = true
+                right = config.read_layout_ids(field.value, mut seen)?
+            } else {
+                fail std.Malformed { at: 0 }
+            }
+        } else {
+            break
+        }
+    }
+    .Some(LayoutConfig { left, center, right })
+}
+
+priv fn config.read_layout_ids(c: std.json.Cursor, mut seen: Vec<str>) -> Vec<str> fails { std.json.Bad, std.Malformed } {
+    if c.kind()? != .Array { fail std.Malformed { at: 0 } }
+    let out: Vec<str> = []
+    let it = c
+    loop {
+        let next = it.next_elem()?
+        if next is .Some(elem) {
+            if elem.kind()? != .Str { fail std.Malformed { at: 0 } }
+            let id = elem.as_str()?
+            if !config.valid_layout_id(id) { fail std.Malformed { at: 0 } }
+            if id != "divider" {
+                if seen.contains(id) { fail std.Malformed { at: 0 } }
+                seen.push(id.clone())
+            }
+            out.push(id)
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn config.read_widget_menu(root: std.json.Cursor) -> Option<Vec<str>> fails { std.json.Bad, std.Malformed } {
+    let .Some(sub) = root.get_field("widgetMenu")? else { return .None }
+    if sub.kind()? != .Array { fail std.Malformed { at: 0 } }
+    let out: Vec<str> = []
+    let it = sub
+    loop {
+        let next = it.next_elem()?
+        if next is .Some(elem) {
+            if elem.kind()? != .Str { fail std.Malformed { at: 0 } }
+            let label = elem.as_str()?
+            if !config.valid_menu_label(label) { fail std.Malformed { at: 0 } }
+            if out.contains(label) { fail std.Malformed { at: 0 } }
+            out.push(label)
+        } else {
+            break
+        }
+    }
+    .Some(out)
+}
+
+priv fn config.read_theme(root: std.json.Cursor, base: Theme) -> Theme fails { std.json.Bad, std.Malformed } {
+    let t = base.clone()
+    if root.get_field("theme")? is .Some(sub) {
+        if sub.kind()? != .Object { fail std.Malformed { at: 0 } }
+        t = config.read_theme_fields(sub, t)?
+    }
+    if root.get_field("colors")? is .Some(cols) {
+        if cols.kind()? != .Object { fail std.Malformed { at: 0 } }
+        t = config.read_colors(cols, t)?
+    }
+    t = config.read_theme_fields(root, t)?
+    t
+}
+
+priv fn config.read_theme_fields(c: std.json.Cursor, base: Theme) -> Theme fails { std.json.Bad, std.Malformed } {
+    let t = base.clone()
+    if c.opt_str("font")? is .Some(v) { t.font = v.clone() }
+    if c.opt_str("family")? is .Some(v) { t.font = v.clone() }
+    if c.opt_str("symbolFont")? is .Some(v) { t.symbol_font = v.clone() }
+    if c.opt_str("symbol_family")? is .Some(v) { t.symbol_font = v.clone() }
+    if c.opt_f64("fontSize")? is .Some(v) { if v >= 6.0 { t.font_size = v } }
+    if c.opt_f64("font_size")? is .Some(v) { if v >= 6.0 { t.font_size = v } }
+    if c.opt_f64("height")? is .Some(v) { if v >= 18.0 { t.height = v } }
+    if c.opt_f64("margin")? is .Some(v) { if v >= 0.0 { t.margin = v } }
+    t.background = config.color_from_field(c, "background", t.background)?
+    t.popup = config.color_from_field(c, "popup", t.popup)?
+    t.border = config.color_from_field(c, "border", t.border)?
+    t.text = config.color_from_field(c, "text", t.text)?
+    t.bright = config.color_from_field(c, "bright", t.bright)?
+    t.secondary = config.color_from_field(c, "secondary", t.secondary)?
+    t.dim = config.color_from_field(c, "dim", t.dim)?
+    t.hover = config.color_from_field(c, "hover", t.hover)?
+    t.selected = config.color_from_field(c, "selected", t.selected)?
+    t.attention = config.color_from_field(c, "attention", t.attention)?
+    t
+}
+
+priv fn config.read_colors(c: std.json.Cursor, base: Theme) -> Theme fails { std.json.Bad, std.Malformed } {
+    config.read_theme_fields(c, base)?
+}
+
+priv fn config.color_from_field(c: std.json.Cursor, key: str, fallback: Color) -> Color fails { std.json.Bad, std.Malformed } {
+    if c.get_field(key)? is .Some(v) {
+        return match config.parse_color(v)? {
+            .Some(col) => col,
+            .None => fail std.Malformed { at: 0 },
+        }
+    }
+    fallback
+}
+
+priv fn config.parse_color(c: std.json.Cursor) -> Option<Color> fails { std.json.Bad, std.Malformed } {
+    match c.kind()? {
+        .Str => {
+            let s = c.as_str()?
+            config.parse_hex_color(s)
+        },
+        .Array => {
+            let vals: Vec<f64> = []
+            let it = c
+            loop {
+                let next = it.next_elem()?
+                if next is .Some(elem) {
+                    vals.push(elem.as_f64()?)
+                } else {
+                    break
+                }
+            }
+            if vals.len() < 3 || vals.len() > 4 { fail std.Malformed { at: 0 } }
+            let a = if vals.len() == 4 { vals[3] } else { 1.0 }
+            config.rgba_numbers(vals[0], vals[1], vals[2], a)
+        },
+        .Object => {
+            let r = 0.0
+            let g = 0.0
+            let b = 0.0
+            let a = 1.0
+            let has_r = false
+            let has_g = false
+            let has_b = false
+            let has_a = false
+            let it = c
+            loop {
+                let next = it.next_field()?
+                if next is .Some(field) {
+                    let key = field.key_str()?
+                    if key == "r" {
+                        if has_r { fail std.Malformed { at: 0 } }
+                        has_r = true
+                        r = field.value.as_f64()?
+                    } else if key == "g" {
+                        if has_g { fail std.Malformed { at: 0 } }
+                        has_g = true
+                        g = field.value.as_f64()?
+                    } else if key == "b" {
+                        if has_b { fail std.Malformed { at: 0 } }
+                        has_b = true
+                        b = field.value.as_f64()?
+                    } else if key == "a" {
+                        if has_a { fail std.Malformed { at: 0 } }
+                        has_a = true
+                        a = field.value.as_f64()?
+                    } else {
+                        fail std.Malformed { at: 0 }
+                    }
+                } else {
+                    break
+                }
+            }
+            if !has_r || !has_g || !has_b { fail std.Malformed { at: 0 } }
+            config.rgba_numbers(r, g, b, a)
+        },
+        _ => fail std.Malformed { at: 0 },
+    }
+}
+
+priv fn config.rgba_numbers(r: f64, g: f64, b: f64, a: f64) -> Option<Color> {
+    if !(r >= 0.0 && r <= 255.0 && g >= 0.0 && g <= 255.0 && b >= 0.0 && b <= 255.0) { return .None }
+    if !(a >= 0.0 && a <= 1.0) { return .None }
+    let scale = if r <= 1.0 && g <= 1.0 && b <= 1.0 { 1.0 } else { 255.0 }
+    .Some(Color { r: r / scale, g: g / scale, b: b / scale, a })
+}
+
+priv fn hex_nibble(c: u8) -> i64 {
+    if c >= '0' && c <= '9' { (c - '0').to_i64() }
+    else if c >= 'a' && c <= 'f' { (c - 'a' + 10).to_i64() }
+    else if c >= 'A' && c <= 'F' { (c - 'A' + 10).to_i64() }
+    else { -1 }
+}
+
+priv fn config.parse_hex_color(s: str) -> Option<Color> {
+    let t = s.trim()
+    if t.is_empty() || t.byte(0) != '#' { return .None }
+    let n = t.len() - 1
+    let at = 1u64
+    if n == 6 || n == 8 {
+        let h0 = hex_nibble(t.byte(at))
+        let h1 = hex_nibble(t.byte(at + 1))
+        let h2 = hex_nibble(t.byte(at + 2))
+        let h3 = hex_nibble(t.byte(at + 3))
+        let h4 = hex_nibble(t.byte(at + 4))
+        let h5 = hex_nibble(t.byte(at + 5))
+        if h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0 || h4 < 0 || h5 < 0 { return .None }
+        let r = h0 * 16 + h1
+        let g = h2 * 16 + h3
+        let b = h4 * 16 + h5
+        let a = if n == 8 {
+            let h6 = hex_nibble(t.byte(at + 6))
+            let h7 = hex_nibble(t.byte(at + 7))
+            if h6 < 0 || h7 < 0 { return .None }
+            (h6 * 16 + h7).to_f64() / 255.0
+        } else { 1.0 }
+        .Some(Color { r: r.to_f64() / 255.0, g: g.to_f64() / 255.0, b: b.to_f64() / 255.0, a })
+    } else if n == 3 || n == 4 {
+        let h0 = hex_nibble(t.byte(at))
+        let h1 = hex_nibble(t.byte(at + 1))
+        let h2 = hex_nibble(t.byte(at + 2))
+        if h0 < 0 || h1 < 0 || h2 < 0 { return .None }
+        let a = if n == 4 {
+            let h3 = hex_nibble(t.byte(at + 3))
+            if h3 < 0 { return .None }
+            (h3 * 17).to_f64() / 255.0
+        } else { 1.0 }
+        .Some(Color { r: (h0 * 17).to_f64() / 255.0, g: (h1 * 17).to_f64() / 255.0, b: (h2 * 17).to_f64() / 255.0, a })
+    } else { .None }
+}

@@ -1,0 +1,318 @@
+/// IPC socket safety tests. Uses synthetic temp paths only.
+namespace bloodbar
+
+test "ipc stale socket replaced with private listener" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bloodbar-ipc", { dir =>
+            let path = dir.clone()
+            path.push("/bar.sock")
+            let stale = std.os.unix_listen_with_mode(path, 8, 0o644) catch { std.os.Errno { .. } => { assert false; return } }
+            std.os.close_quiet(move stale)
+            let srv = ipc.listen(path)
+            assert srv.fd >= 0
+            let st = std.os.lstat(path) catch { std.os.Errno { .. } => { assert false; ipc.close(mut srv); return } }
+            assert (std.sys.stat_mode(st) & 0o777) == 0o600
+            let client = std.os.unix_connect(path) catch { std.os.Errno { .. } => { assert false; ipc.close(mut srv); return } }
+            let msg = std.bytes.of_str("call bar toggleCalendar\n")
+            let sent = try { std.os.send_all(client, msg.view_of())?; true } catch { std.os.Errno { .. } => false }
+            assert sent
+            let cmds = ipc.poll(mut srv)
+            assert cmds.len() == 1 && cmds[0] == "call bar toggleCalendar"
+            let buf: [u8; 16] = [0; 16]
+            let got = try { std.os.Libc.read(std.os.Fd.borrow(client).raw_fd(), mut buf)? } catch { std.os.Errno { .. } => 0 }
+            assert got > 0
+            assert std.text.from_utf8_lossy(buf[0..got.to_u64()]) == "ok\n"
+            std.os.close_quiet(move client)
+            ipc.close(mut srv)
+            let gone = std.sys.zero_stat()
+            assert std.os.lstat_code(path, mut gone) == std.os.ENOENT
+        }) catch { _ => assert false }
+    }
+}
+
+test "ipc listen preserves regular file and failed close leaves it" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bloodbar-ipc", { dir =>
+            let path = dir.clone()
+            path.push("/regular.sock")
+            std.sys.write_text(path, "keep") catch { _ => { assert false; return } }
+            let srv = ipc.listen(path)
+            assert srv.fd < 0
+            ipc.close(mut srv)
+            let still = std.sys.Fs.read_text(path) catch { _ => { assert false; return } }
+            assert still == "keep"
+        }) catch { _ => assert false }
+    }
+}
+
+test "ipc listen preserves symlink and its target" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bloodbar-ipc", { dir =>
+            let path = dir.clone()
+            path.push("/link.sock")
+            let target = dir.clone()
+            target.push("/target.txt")
+            std.sys.write_text(target, "target-data") catch { _ => { assert false; return } }
+            std.os.symlink(target, path) catch { std.os.Errno { .. } => { assert false; return } }
+            let srv = ipc.listen(path)
+            assert srv.fd < 0
+            ipc.close(mut srv)
+            let st = std.os.lstat(path) catch { std.os.Errno { .. } => { assert false; return } }
+            assert (std.sys.stat_mode(st) & 0o170000) == 0o120000
+            let still = std.sys.Fs.read_text(target) catch { _ => { assert false; return } }
+            assert still == "target-data"
+        }) catch { _ => assert false }
+    }
+}
+
+test "ipc listen leaves active listener untouched" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bloodbar-ipc", { dir =>
+            let path = dir.clone()
+            path.push("/active.sock")
+            let first = ipc.listen(path)
+            assert first.fd >= 0
+            let second = ipc.listen(path)
+            assert second.fd < 0
+            ipc.close(mut second)
+            let st = std.os.lstat(path) catch { std.os.Errno { .. } => { assert false; ipc.close(mut first); return } }
+            assert (std.sys.stat_mode(st) & 0o170000) == 0o140000
+            let client = std.os.unix_connect(path) catch { std.os.Errno { .. } => { assert false; ipc.close(mut first); return } }
+            std.os.close_quiet(move client)
+            ipc.close(mut first)
+            let gone = std.sys.zero_stat()
+            assert std.os.lstat_code(path, mut gone) == std.os.ENOENT
+        }) catch { _ => assert false }
+    }
+}
+
+test "ipc close does not unlink a replacement path" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bloodbar-ipc", { dir =>
+            let path = dir.clone()
+            path.push("/replace.sock")
+            let srv = ipc.listen(path)
+            assert srv.fd >= 0
+            std.os.Libc.unlink(path) catch { std.os.Errno { .. } => { assert false; ipc.close(mut srv); return } }
+            std.sys.write_text(path, "replaced") catch { _ => { assert false; ipc.close(mut srv); return } }
+            ipc.close(mut srv)
+            let still = std.sys.Fs.read_text(path) catch { _ => { assert false; return } }
+            assert still == "replaced"
+        }) catch { _ => assert false }
+    }
+}
+
+@timeout(ms: 2000)
+test "ipc poll does not block on idle client" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bloodbar-ipc", { dir =>
+            let path = dir.clone()
+            path.push("/idle.sock")
+            let srv = ipc.listen(path)
+            assert srv.fd >= 0
+            let idle = std.os.unix_connect(path) catch { std.os.Errno { .. } => { assert false; ipc.close(mut srv); return } }
+            let cmds = ipc.poll(mut srv)
+            assert cmds.len() == 0
+            std.os.close_quiet(move idle)
+            let client = std.os.unix_connect(path) catch { std.os.Errno { .. } => { assert false; ipc.close(mut srv); return } }
+            let msg = std.bytes.of_str("toggleAudio\n")
+            let sent = try { std.os.send_all(client, msg.view_of())?; true } catch { std.os.Errno { .. } => false }
+            assert sent
+            let next = ipc.poll(mut srv)
+            assert next.len() == 1 && next[0] == "toggleAudio"
+            std.os.close_quiet(move client)
+            ipc.close(mut srv)
+        }) catch { _ => assert false }
+    }
+}
+
+test "ipc poll survives client disconnecting before reply" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bloodbar-ipc", { dir =>
+            let path = dir.clone()
+            path.push("/gone.sock")
+            let srv = ipc.listen(path)
+            assert srv.fd >= 0
+            let gone = std.os.unix_connect(path) catch { std.os.Errno { .. } => { assert false; ipc.close(mut srv); return } }
+            std.os.close_quiet(move gone)
+            let cmds = ipc.poll(mut srv)
+            assert cmds.len() == 0
+            let client = std.os.unix_connect(path) catch { std.os.Errno { .. } => { assert false; ipc.close(mut srv); return } }
+            let msg = std.bytes.of_str("widgets\n")
+            let sent = try { std.os.send_all(client, msg.view_of())?; true } catch { std.os.Errno { .. } => false }
+            assert sent
+            let next = ipc.poll(mut srv)
+            assert next.len() == 1 && next[0] == "widgets"
+            std.os.close_quiet(move client)
+            ipc.close(mut srv)
+        }) catch { _ => assert false }
+    }
+}
+
+test "ipc parse validates targets functions and pages" {
+    assert ipc.parse("call bar toggleCalendar") is .Calendar
+    assert ipc.parse("call bar toggleAudio") is .Audio
+    assert ipc.parse("call bar widgets") is .Widgets
+    if ipc.parse("call bar widgets Focus timer") is .Widgets { page } {
+        assert page == "Focus timer"
+    } else {
+        assert false
+    }
+    assert ipc.parse("call bar widgets Hardware") is .Widgets
+    assert ipc.parse("call bar widgets Network") is .Widgets
+    assert ipc.parse("call bar widgets Media") is .Widgets
+    assert ipc.parse("call bar widgets Microphone") is .Widgets
+    assert ipc.parse("call bar widgets Clipboard") is .Widgets
+    assert ipc.parse("call bar widgets Notifications") is .Widgets
+    assert ipc.parse("call bar bogus") is .Unknown
+    assert ipc.parse("call foo toggleCalendar") is .Unknown
+    assert ipc.parse("call bar toggleCalendar extra") is .Unknown
+    assert ipc.parse("call bar widgets Bogus") is .Unknown
+    assert ipc.parse("call bar widgets Focus timer extra") is .Unknown
+    assert ipc.parse("call bar") is .Unknown
+    assert ipc.parse("call bar ") is .Unknown
+}
+
+test "ipc poll rejects invalid commands and unknown pages without acknowledging" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bloodbar-ipc-bad", { dir =>
+            let path = dir.clone()
+            path.push("/bar.sock")
+            let srv = ipc.listen(path)
+            assert srv.fd >= 0
+            let bad = [
+                "call bar bogus\n",
+                "call foo toggleCalendar\n",
+                "call bar toggleCalendar extra\n",
+                "call bar widgets Unknown\n",
+                "call bar widgets Focus timer extra\n",
+                "call bar \n",
+                "garbage\n",
+                "toggleAudio extra\n",
+            ]
+            for i in 0..bad.len() {
+                let client = std.os.unix_connect(path) catch { std.os.Errno { .. } => { assert false; ipc.close(mut srv); return } }
+                let msg = std.bytes.of_str(bad[i])
+                let sent = try { std.os.send_all(client, msg.view_of())?; true } catch { std.os.Errno { .. } => false }
+                assert sent
+                let cmds = ipc.poll(mut srv)
+                assert cmds.len() == 0
+                let buf: [u8; 64] = [0; 64]
+                let got = try { std.os.Libc.read(std.os.Fd.borrow(client).raw_fd(), mut buf)? } catch { std.os.Errno { .. } => 0 }
+                assert got > 0
+                let reply = std.text.from_utf8_lossy(buf[0..got.to_u64()]).trim()
+                assert reply != "ok"
+                assert reply.starts_with("error")
+                std.os.close_quiet(move client)
+            }
+            let valid = ["call bar widgets\n", "call bar widgets Focus timer\n", "call bar widgets Media\n"]
+            for i in 0..valid.len() {
+                let client = std.os.unix_connect(path) catch { std.os.Errno { .. } => { assert false; ipc.close(mut srv); return } }
+                let msg = std.bytes.of_str(valid[i])
+                let sent = try { std.os.send_all(client, msg.view_of())?; true } catch { std.os.Errno { .. } => false }
+                assert sent
+                let cmds = ipc.poll(mut srv)
+                assert cmds.len() == 1
+                let buf: [u8; 16] = [0; 16]
+                let got = try { std.os.Libc.read(std.os.Fd.borrow(client).raw_fd(), mut buf)? } catch { std.os.Errno { .. } => 0 }
+                assert got > 0
+                assert std.text.from_utf8_lossy(buf[0..got.to_u64()]) == "ok\n"
+                std.os.close_quiet(move client)
+            }
+            ipc.close(mut srv)
+        }) catch { _ => assert false }
+    }
+}
+
+@timeout(ms: 2000)
+test "ipc poll handles fragmented writes and rejects incomplete requests" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bloodbar-ipc-frag", { dir =>
+            let path = dir.clone()
+            path.push("/bar.sock")
+            let srv = ipc.listen(path)
+            assert srv.fd >= 0
+
+            let partial = std.os.unix_connect(path) catch { std.os.Errno { .. } => { assert false; ipc.close(mut srv); return } }
+            let first = std.bytes.of_str("call bar toggle")
+            let sent_part = try { std.os.send_all(partial, first.view_of())?; true } catch { std.os.Errno { .. } => false }
+            assert sent_part
+            let none = ipc.poll(mut srv)
+            assert none.len() == 0
+            let rbuf: [u8; 64] = [0; 64]
+            let rgot = try { std.os.Libc.read(std.os.Fd.borrow(partial).raw_fd(), mut rbuf)? } catch { std.os.Errno { .. } => 0 }
+            assert rgot > 0
+            let rtext = std.text.from_utf8_lossy(rbuf[0..rgot.to_u64()]).trim()
+            assert rtext != "ok" && rtext.starts_with("error")
+            std.os.close_quiet(move partial)
+
+            let client = std.os.unix_connect(path) catch { std.os.Errno { .. } => { assert false; ipc.close(mut srv); return } }
+            let a = std.bytes.of_str("call bar ")
+            let b = std.bytes.of_str("widgets Focus timer\n")
+            let sent_a = try { std.os.send_all(client, a.view_of())?; true } catch { std.os.Errno { .. } => false }
+            assert sent_a
+            let sent_b = try { std.os.send_all(client, b.view_of())?; true } catch { std.os.Errno { .. } => false }
+            assert sent_b
+            let cmds = ipc.poll(mut srv)
+            assert cmds.len() == 1 && cmds[0] == "call bar widgets Focus timer"
+            let buf: [u8; 16] = [0; 16]
+            let got = try { std.os.Libc.read(std.os.Fd.borrow(client).raw_fd(), mut buf)? } catch { std.os.Errno { .. } => 0 }
+            assert got > 0
+            assert std.text.from_utf8_lossy(buf[0..got.to_u64()]) == "ok\n"
+            std.os.close_quiet(move client)
+            ipc.close(mut srv)
+        }) catch { _ => assert false }
+    }
+}
+
+@timeout(ms: 4000)
+test "ipc call times out on a silent unix server and still delivered request" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bloodbar-ipc-silent", { dir =>
+            let path = dir.clone()
+            path.push("/silent.sock")
+            let listener = std.os.unix_listen_with_mode(path, 8, 0o600) catch { std.os.Errno { .. } => { assert false; return } }
+            defer std.os.close_quiet(move listener)
+            let timer = std.time.Timer.start()
+            let reply = ipc.call(path, "call bar toggleAudio")
+            let elapsed_ms = timer.elapsed_ms()
+            assert reply == "error: reply timeout"
+            assert elapsed_ms >= 1000u64 && elapsed_ms < 2200u64
+            // The silent server accepts and reads the delivered line after the client gives up.
+            let client = try { std.os.accept(listener)? } catch { std.os.Errno { .. } => { assert false; return } }
+            defer std.os.close_quiet(move client)
+            let buf: [u8; 128] = [0; 128]
+            let got = try { std.os.Libc.read(std.os.Fd.borrow(client).raw_fd(), mut buf)? } catch { std.os.Errno { .. } => 0 }
+            assert got > 0
+            assert std.text.from_utf8_lossy(buf[0..got.to_u64()]).trim() == "call bar toggleAudio"
+        }) catch { _ => assert false }
+    }
+}
+
+@timeout(ms: 2000)
+test "ipc poll bounds slow request handling" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.r#test.with_temp_dir("bloodbar-ipc-slow", { dir =>
+            let path = dir.clone()
+            path.push("/slow.sock")
+            let srv = ipc.listen(path)
+            assert srv.fd >= 0
+            let client = std.os.unix_connect(path) catch { std.os.Errno { .. } => { assert false; ipc.close(mut srv); return } }
+            let partial = std.bytes.of_str("call bar toggle")
+            let sent = try { std.os.send_all(client, partial.view_of())?; true } catch { std.os.Errno { .. } => false }
+            assert sent
+            let timer = std.time.Timer.start()
+            let cmds = ipc.poll(mut srv)
+            let elapsed_ms = timer.elapsed_ms()
+            assert cmds.len() == 0
+            assert elapsed_ms < 1000u64
+            let buf: [u8; 64] = [0; 64]
+            let got = try { std.os.Libc.read(std.os.Fd.borrow(client).raw_fd(), mut buf)? } catch { std.os.Errno { .. } => 0 }
+            assert got > 0
+            let reply = std.text.from_utf8_lossy(buf[0..got.to_u64()]).trim()
+            assert reply.starts_with("error")
+            std.os.close_quiet(move client)
+            ipc.close(mut srv)
+        }) catch { _ => assert false }
+    }
+}

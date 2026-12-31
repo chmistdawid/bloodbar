@@ -1,0 +1,2582 @@
+/// System stats, PipeWire audio, Hyprland workspaces and MPRIS data for Bloodbar.
+namespace bloodbar
+
+// ---------- required public data types ----------
+
+@derive(Copy)
+pub struct Sample {
+    pub cpu: Option<u8>,
+    pub gpu: Option<u8>,
+    pub memory_percent: Option<u8>,
+    pub down: Option<u64>,
+    pub up: Option<u64>,
+}
+
+pub struct AudioSink {
+    pub id: str,
+    pub description: str,
+}
+
+pub struct AudioState {
+    pub available: bool,
+    pub sink_id: str,
+    pub sink_description: str,
+    pub volume: f64,
+    pub muted: bool,
+    pub sinks: Vec<AudioSink>,
+    pub mic_available: bool,
+    pub mic_description: str,
+    pub mic_muted: bool,
+    pub recording: bool,
+    // Extra public input-device data for the microphone page / future popups.
+    pub mic_id: str,
+    pub mic_volume: f64,
+    pub sources: Vec<AudioSink>,
+    priv sink_indices: Vec<i64>,
+    priv sink_volumes: Vec<f64>,
+    priv sink_mutes: Vec<bool>,
+    priv source_indices: Vec<i64>,
+    priv source_volumes: Vec<f64>,
+    priv source_mutes: Vec<bool>,
+    priv popup_hover: i32,
+    priv popup_dragging: bool,
+    priv popup_drag_volume: f64,
+}
+
+pub struct Temperature {
+    pub label: str,
+    pub celsius: i64,
+}
+
+pub struct SystemData {
+    pub available: bool,
+    pub cpu: Option<u8>,
+    pub memory_percent: Option<u8>,
+    pub memory_used: u64,
+    pub memory_total: u64,
+    pub disk_percent: Option<u8>,
+    pub disk_used: u64,
+    pub disk_total: u64,
+    pub disk_free: u64,
+    pub net_interface: str,
+    pub net_state: str,
+    pub net_addresses: Vec<str>,
+    pub net_down: Option<u64>,
+    pub net_up: Option<u64>,
+    pub gpu: Option<u8>,
+    pub temperatures: Vec<Temperature>,
+    pub samples: Vec<Sample>,
+    pub audio: AudioState,
+    priv last_sample_ms: i64,
+    priv next_sample_ms: i64,
+    priv next_net_ms: i64,
+    priv next_audio_ms: i64,
+    priv cpu_prev_total: u64,
+    priv cpu_prev_idle: u64,
+    priv cpu_prev_valid: bool,
+    priv net_last_ms: i64,
+    priv net_last_rx: u64,
+    priv net_last_tx: u64,
+    priv net_last_iface: str,
+    priv net_last_valid: bool,
+    pub changed: bool = false,
+}
+
+// ---------- Hyprland public data types ----------
+
+pub struct HyprWorkspace {
+    pub id: i64,
+    pub name: str,
+    pub monitor: str,
+    pub monitor_id: i64,
+    pub active: bool,
+    pub urgent: bool,
+    pub focused: bool,
+    pub windows: u64,
+    pub last_window: str,
+}
+
+pub struct HyprWindow {
+    pub address: str,
+    pub title: str,
+    pub class: str,
+    pub workspace_id: i64,
+    pub monitor_id: i64,
+    pub hidden: bool,
+    pub floating: bool,
+    pub pid: i64,
+}
+
+pub struct HyprMonitor {
+    pub id: i64,
+    pub name: str,
+    pub description: str,
+    pub width: i64,
+    pub height: i64,
+    pub x: i64,
+    pub y: i64,
+    pub scale: f64,
+    pub focused: bool,
+    pub active_workspace_id: i64,
+    pub active_workspace_name: str,
+    pub special_workspace_name: str,
+}
+
+pub struct HyprState {
+    pub available: bool,
+    pub workspaces: Vec<HyprWorkspace>,
+    pub windows: Vec<HyprWindow>,
+    pub monitors: Vec<HyprMonitor>,
+    pub active_window_address: str,
+    pub active_window_title: str,
+    pub active_window_class: str,
+    pub active_window_workspace_id: i64,
+    pub active_monitor: str,
+    priv focused_windows: Vec<DataFocusedWindow>,
+    priv urgent_workspaces: Vec<i64>,
+    priv pending_urgent: Vec<str>,
+    priv event_fd: i32,
+    priv event_pending: str,
+    priv cmd_path: str,
+    priv event_path: str,
+    priv last_ms: i64,
+    priv next_connect_ms: i64,
+    priv next_refresh_ms: i64,
+    priv refresh_failures: u64,
+    priv connect_failures: u64,
+    pub changed: bool = false,
+}
+
+priv struct DataFocusedWindow {
+    workspace_id: i64,
+    address: str,
+}
+
+// ---------- MPRIS public data types (helper API for widgets/lead) ----------
+
+pub struct MediaInfo {
+    pub player_name: str,
+    pub identity: str,
+    pub track_title: str,
+    pub track_artist: str,
+    pub is_playing: bool,
+    pub can_seek: bool,
+    pub can_go_previous: bool,
+    pub can_go_next: bool,
+    pub can_toggle_playing: bool,
+    pub position_ms: u64,
+    pub length_ms: u64,
+}
+
+pub struct MediaState {
+    pub available: bool,
+    pub players: Vec<MediaInfo>,
+    pub active_player: str,
+    priv last_ms: i64,
+    priv next_ms: i64,
+}
+
+// ---------- raw JSON shapes ----------
+
+@derive(std.Json)
+priv struct DataIpAddrInfo {
+    local: Option<str> = .None,
+    prefixlen: Option<u64> = .None,
+    scope: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct DataIpIface {
+    addr_info: Vec<DataIpAddrInfo> = [],
+}
+
+@derive(std.Json)
+priv struct DataPactlInfo {
+    default_sink_name: Option<str> = .None,
+    default_source_name: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct DataPactlNode {
+    index: Option<i64> = .None,
+    name: Option<str> = .None,
+    description: Option<str> = .None,
+    mute: Option<bool> = .None,
+    volume: Option<std.json.Value> = .None,
+}
+
+@derive(std.Json)
+priv struct DataPactlSourceOutput {
+    source: Option<i64> = .None,
+    corked: Option<bool> = .None,
+    state: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct DataAudioSnapshot {
+    default_sink_name: str,
+    default_source_name: str,
+    sinks: Vec<DataPactlNode>,
+    sources: Vec<DataPactlNode>,
+    source_outputs: Vec<DataPactlSourceOutput>,
+}
+
+@derive(std.Json)
+priv struct DataPactlList {
+    sinks: Vec<DataPactlNode> = [],
+    sources: Vec<DataPactlNode> = [],
+    source_outputs: Vec<DataPactlSourceOutput> = [],
+}
+
+@derive(std.Json)
+priv struct DataHyprWsRaw {
+    id: Option<i64> = .None,
+    name: Option<str> = .None,
+    monitor: Option<str> = .None,
+    monitorID: Option<i64> = .None,
+    windows: Option<u64> = .None,
+    lastwindow: Option<str> = .None,
+    urgent: Option<bool> = .None,
+}
+
+@derive(std.Json)
+priv struct DataHyprWsRef {
+    id: Option<i64> = .None,
+    name: Option<str> = .None,
+    address: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct DataHyprClientRaw {
+    address: Option<str> = .None,
+    title: Option<str> = .None,
+    @std.Json(rename: "class") class_name: Option<str> = .None,
+    workspace: Option<DataHyprWsRef> = .None,
+    monitor: Option<i64> = .None,
+    hidden: Option<bool> = .None,
+    floating: Option<bool> = .None,
+    pid: Option<i64> = .None,
+}
+
+@derive(std.Json)
+priv struct DataHyprMonitorRaw {
+    id: Option<i64> = .None,
+    name: Option<str> = .None,
+    description: Option<str> = .None,
+    width: Option<i64> = .None,
+    height: Option<i64> = .None,
+    x: Option<i64> = .None,
+    y: Option<i64> = .None,
+    scale: Option<f64> = .None,
+    focused: Option<bool> = .None,
+    activeWorkspace: Option<DataHyprWsRef> = .None,
+    specialWorkspace: Option<DataHyprWsRef> = .None,
+}
+
+// ---------- constants ----------
+
+priv const DATA_POPUP_W: f64 = 330.0
+priv const DATA_PAD: f64 = 14.0
+priv const DATA_GAP: f64 = 12.0
+priv const DATA_CONTENT_W: f64 = 302.0
+priv const DATA_TITLE_H: f64 = 19.0
+priv const DATA_DESC_H: f64 = 16.0
+priv const DATA_ROW_H: f64 = 26.0
+priv const DATA_SEP_H: f64 = 1.0
+priv const DATA_ITEM_H: f64 = 26.0
+priv const DATA_ITEM_GAP: f64 = 4.0
+priv const DATA_TITLE_Y: f64 = 14.0
+priv const DATA_DESC_Y: f64 = 45.0
+priv const DATA_ROW_Y: f64 = 73.0
+priv const DATA_SEP_Y: f64 = 111.0
+priv const DATA_LIST_Y: f64 = 124.0
+priv const DATA_SLIDER_W: f64 = 208.0
+priv const DATA_MUTE_X: f64 = 232.0
+priv const DATA_MUTE_W: f64 = 84.0
+priv const DATA_STATS_MS: i64 = 2000
+priv const DATA_NET_MS: i64 = 5000
+priv const DATA_AUDIO_MS: i64 = 2000
+priv const DATA_STALE_MS: i64 = 10000
+priv const DATA_MEDIA_MS: i64 = 1000
+priv const DATA_HYPR_FALLBACK_MS: i64 = 2000
+priv const DATA_HYPR_CONNECT_MS: i64 = 2000
+priv const DATA_HYPR_IO_BUDGET_MS: u64 = 250u64
+priv const DATA_HYPR_MAX_RESPONSE: u64 = 4_000_000u64
+priv const DATA_HYPR_MAX_PENDING: u64 = 65_536u64
+priv const DATA_HYPR_BACKOFF_CAP_MS: i64 = 30_000
+priv const DATA_KEY_ESCAPE: u32 = 0xff1b
+
+// ---------- generic process / fs helpers ----------
+
+priv fn data_run_capture(args: Vec<str>, timeout_ms: u64) -> Option<str> needs { std.sys.Process } {
+    if args.len() == 0 { return .None }
+    let cmd = std.sys.command(args[0].clone())
+    for i in 1..args.len() {
+        std.sys.arg(mut cmd, args[i].clone())
+    }
+    std.sys.timeout(mut cmd, timeout_ms * 1000000u64)
+    let out = std.sys.Process.run(cmd) catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => return .None }
+    .Some(out.stdout)
+}
+
+priv fn data_run_ok(args: Vec<str>, timeout_ms: u64) -> bool needs { std.sys.Process } {
+    data_run_capture(args, timeout_ms).is_some()
+}
+
+priv fn data_read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+priv fn data_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn data_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in s.split(" ") {
+        if !t.is_empty() { out.push(t.clone()) }
+    }
+    out
+}
+
+priv fn data_percent_u8(part: u64, whole: u64) -> Option<u8> {
+    if whole == 0 { return .None }
+    let p = std.f64.clamp(std.f64.round(part.to_f64() * 100.0 / whole.to_f64()), 0.0, 100.0)
+    .Some(p.to_u8())
+}
+
+priv fn data_clamp01(v: f64) -> f64 {
+    std.f64.clamp(v, 0.0, 1.0)
+}
+
+priv fn data_strip_0x(s: str) -> str {
+    if s.starts_with("0x") && s.len() >= 2 { s[2..s.len()].clone() } else { s.clone() }
+}
+
+priv fn data_same_address(a: str, b: str) -> bool {
+    let x = data_strip_0x(a)
+    let y = data_strip_0x(b)
+    x == y
+}
+
+priv fn data_parse_u64(s: str) -> Option<u64> {
+    let v = std.num.parse_u64(s) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(v)
+}
+
+priv fn data_parse_i64(s: str) -> Option<i64> {
+    let v = std.num.parse_i64(s) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(v)
+}
+
+// ---------- CPU, memory, disk ----------
+
+priv fn data_parse_cpu_stat(text: str) -> Option<(u64, u64)> {
+    let lines = text.lines()
+    if lines.len() == 0 { return .None }
+    let toks = lines[0].split(" ")
+    let idx = 0u64
+    let total = 0u64
+    let idle = 0u64
+    for tok in toks {
+        if tok.is_empty() { continue }
+        if idx == 0 {
+            idx = 1
+            continue
+        }
+        let .Some(v) = data_parse_u64(tok) else { return .None }
+        total += v
+        if idx == 4 || idx == 5 { idle += v }
+        idx += 1
+        if idx == 9 { break }
+    }
+    if idx < 9 { return .None }
+    .Some((total, idle))
+}
+
+priv fn data_cpu_times() -> Option<(u64, u64)> needs { std.sys.Fs } {
+    let .Some(text) = data_read_text("/proc/stat") else { return .None }
+    data_parse_cpu_stat(text)
+}
+
+priv fn data_cpu_sample(mut d: SystemData) -> bool needs { std.sys.Fs } {
+    let cur = data_cpu_times()
+    let .Some(c) = cur else {
+        d.cpu = .None
+        d.cpu_prev_valid = false
+        return false
+    }
+    let total = c.0
+    let idle = c.1
+    if d.cpu_prev_valid && total > d.cpu_prev_total {
+        let dt = total - d.cpu_prev_total
+        let di = if idle >= d.cpu_prev_idle { idle - d.cpu_prev_idle } else { 0u64 }
+        let busy_ratio = 1.0 - di.to_f64() / dt.to_f64()
+        let pct = std.f64.clamp(std.f64.round(busy_ratio * 100.0), 0.0, 100.0)
+        d.cpu = .Some(pct.to_u8())
+    } else {
+        d.cpu = .None
+    }
+    d.cpu_prev_total = total
+    d.cpu_prev_idle = idle
+    d.cpu_prev_valid = true
+    true
+}
+
+priv fn data_parse_meminfo(text: str) -> Option<(u64, u64)> {
+    let total = 0u64
+    let available = 0u64
+    let got_total = false
+    let got_available = false
+    for line in text.lines() {
+        if line.starts_with("MemTotal:") {
+            let words = data_words(line)
+            if words.len() >= 2 {
+                if data_parse_u64(words[1]) is .Some(kb) {
+                    total = kb * 1024u64
+                    got_total = true
+                }
+            }
+        } else if line.starts_with("MemAvailable:") {
+            let words = data_words(line)
+            if words.len() >= 2 {
+                if data_parse_u64(words[1]) is .Some(kb) {
+                    available = kb * 1024u64
+                    got_available = true
+                }
+            }
+        }
+    }
+    if !got_total || !got_available || total == 0 { return .None }
+    if available > total { available = total }
+    .Some((total - available, total))
+}
+
+priv fn data_memory_usage() -> Option<(u64, u64)> needs { std.sys.Fs } {
+    let .Some(text) = data_read_text("/proc/meminfo") else { return .None }
+    data_parse_meminfo(text)
+}
+
+priv fn data_parse_df(text: str) -> Option<(u64, u64, u64)> {
+    let lines = text.lines()
+    if lines.len() < 2 { return .None }
+    let words = data_words(lines[1])
+    if words.len() < 4 { return .None }
+    let .Some(total) = data_parse_u64(words[1]) else { return .None }
+    let .Some(used) = data_parse_u64(words[2]) else { return .None }
+    let .Some(free) = data_parse_u64(words[3]) else { return .None }
+    .Some((used, total, free))
+}
+
+priv fn data_disk_usage() -> Option<(u64, u64, u64)> needs { std.sys.Process } {
+    let args = ["df", "-P", "-B1", "/"].to_vec()
+    let .Some(text) = data_run_capture(args, 500u64) else { return .None }
+    data_parse_df(text)
+}
+
+// ---------- temperatures and GPU load ----------
+
+priv fn data_hardware_readings() -> (Vec<Temperature>, Option<u8>) needs { std.sys.Fs } {
+    let temps: Vec<Temperature> = []
+    let entries = std.sys.Fs.list("/sys/class/hwmon") catch { std.sys.IoError { .. } => return (temps, .None) }
+    for e in entries {
+        if !e.name.starts_with("hwmon") { continue }
+        let base = "/sys/class/hwmon/"
+        base.push(e.name)
+        let name_path = base.clone()
+        name_path.push("/name")
+        let .Some(name_text) = data_read_text(name_path) else { continue }
+        let name = name_text.trim()
+        let label = if name == "k10temp" || name == "coretemp" {
+            "CPU"
+        } else if name == "amdgpu" {
+            "GPU"
+        } else if name == "nvme" {
+            "SSD"
+        } else {
+            ""
+        }
+        if label.is_empty() { continue }
+        let temp_path = base.clone()
+        temp_path.push("/temp1_input")
+        let .Some(temp_text) = data_read_text(temp_path) else { continue }
+        let .Some(milli) = data_parse_i64(temp_text.trim()) else { continue }
+        let celsius = std.f64.round(milli.to_f64() / 1000.0).to_i64()
+        let key = label.clone()
+        let suffix = 2u64
+        loop {
+            let exists = false
+            for t in temps {
+                if t.label == key { exists = true }
+            }
+            if !exists { break }
+            key = label.clone()
+            key.push(" ")
+            std.text.push_u64(mut key, suffix)
+            suffix += 1
+        }
+        temps.push(Temperature { label: key, celsius })
+    }
+    temps.sort_by_key { t => t.label.clone() }
+
+    let gpu: Option<u8> = .None
+    let drm_entries = std.sys.Fs.list("/sys/class/drm") catch { std.sys.IoError { .. } => return (temps, gpu) }
+    for e in drm_entries {
+        if !e.name.starts_with("card") { continue }
+        let p = "/sys/class/drm/"
+        p.push(e.name)
+        p.push("/device/gpu_busy_percent")
+        let .Some(text) = data_read_text(p) else { continue }
+        let .Some(v) = data_parse_i64(text.trim()) else { continue }
+        if v < 0 { continue }
+        let clamped = if v > 100 { 100u8 } else { v.to_u8() }
+        if gpu is .None {
+            gpu = .Some(clamped)
+        } else if gpu is .Some(old) {
+            if clamped > old { gpu = .Some(clamped) }
+        }
+    }
+    (temps, gpu)
+}
+
+// ---------- network ----------
+
+priv fn data_parse_ip_json(text: str) -> (Vec<str>, bool) {
+    let addresses: Vec<str> = []
+    let address_error = false
+    let decoded: Option<Vec<DataIpIface>> = try {
+        .Some(std.json.decode<Vec<DataIpIface>>(text)?)
+    } catch { std.json.Bad { .. } => .None }
+    if decoded is .Some(list) {
+        for iface_obj in list {
+            for a in iface_obj.addr_info {
+                let local_opt = a.local
+                let prefix_opt = a.prefixlen
+                if local_opt is .None || prefix_opt is .None {
+                    address_error = true
+                    continue
+                }
+                let .Some(scope) = a.scope else { continue }
+                if scope != "global" { continue }
+                let .Some(local) = local_opt else { continue }
+                let .Some(prefix) = prefix_opt else { continue }
+                let s = local.clone()
+                s.push("/")
+                std.text.push_u64(mut s, prefix)
+                addresses.push(s)
+            }
+        }
+    } else {
+        address_error = true
+    }
+    (addresses, address_error)
+}
+
+priv fn data_network_select() -> (str, str, Vec<str>) needs { std.sys.Fs, std.sys.Process } {
+    let addrs: Vec<str> = []
+    let entries = std.sys.Fs.list("/sys/class/net") catch { std.sys.IoError { .. } => return ("Ethernet", "disconnected", addrs) }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.name == "eno1" { names.push(e.name.clone()) }
+    }
+    for e in entries {
+        if e.name != "eno1" { names.push(e.name.clone()) }
+    }
+    let first_wired = ""
+    let first_connected = ""
+    for name in names {
+        let base = "/sys/class/net/"
+        base.push(name)
+        let dev = base.clone()
+        dev.push("/device")
+        let wireless = base.clone()
+        wireless.push("/wireless")
+        if !data_exists(dev) || data_exists(wireless) { continue }
+        if first_wired.is_empty() { first_wired = name.clone() }
+        let carrier_path = base.clone()
+        carrier_path.push("/carrier")
+        let carrier = data_read_text(carrier_path) ?? ""
+        if carrier.trim() == "1" && first_connected.is_empty() {
+            first_connected = name.clone()
+        }
+    }
+    let iface = if !first_connected.is_empty() { first_connected } else { first_wired }
+    if iface.is_empty() {
+        return ("Ethernet", "disconnected", addrs)
+    }
+    let linked = !first_connected.is_empty()
+    let addresses: Vec<str> = []
+    let address_error = false
+    if linked {
+        let args = ["ip", "-j", "address", "show", "dev", iface.clone()].to_vec()
+        let ip_opt = data_run_capture(args, 2000u64)
+        if ip_opt is .Some(ip_text) {
+            let parsed = data_parse_ip_json(ip_text)
+            for a in parsed.0 { addresses.push(a.clone()) }
+            address_error = parsed.1
+        } else {
+            address_error = true
+        }
+    }
+    let state = if address_error {
+        "unknown"
+    } else if addresses.len() > 0 {
+        "connected"
+    } else if linked {
+        "linked"
+    } else {
+        "disconnected"
+    }
+    (iface, state.clone(), addresses)
+}
+
+priv fn data_traffic_rate(valid: bool, same_iface: bool, prev_ms: i64, now_ms: i64, prev_rx: u64, prev_tx: u64, rx: u64, tx: u64) -> Option<(u64, u64)> {
+    if !valid || !same_iface || now_ms <= prev_ms || rx < prev_rx || tx < prev_tx { return .None }
+    let elapsed = (now_ms - prev_ms).to_f64()
+    if elapsed <= 0.0 { return .None }
+    let down = std.f64.round((rx - prev_rx).to_f64() * 1000.0 / elapsed)
+    let up = std.f64.round((tx - prev_tx).to_f64() * 1000.0 / elapsed)
+    .Some((down.to_u64(), up.to_u64()))
+}
+
+priv fn data_update_traffic(mut d: SystemData, now_ms: i64) -> bool needs { std.sys.Fs } {
+    if d.net_interface.is_empty() {
+        d.net_down = .None
+        d.net_up = .None
+        d.net_last_valid = false
+        return false
+    }
+    let base = "/sys/class/net/"
+    base.push(d.net_interface)
+    let rx_path = base.clone()
+    rx_path.push("/statistics/rx_bytes")
+    let tx_path = base.clone()
+    tx_path.push("/statistics/tx_bytes")
+    let .Some(rx_text) = data_read_text(rx_path) else {
+        d.net_down = .None
+        d.net_up = .None
+        d.net_last_valid = false
+        return false
+    }
+    let .Some(tx_text) = data_read_text(tx_path) else {
+        d.net_down = .None
+        d.net_up = .None
+        d.net_last_valid = false
+        return false
+    }
+    let .Some(rx) = data_parse_u64(rx_text.trim()) else {
+        d.net_down = .None
+        d.net_up = .None
+        d.net_last_valid = false
+        return false
+    }
+    let .Some(tx) = data_parse_u64(tx_text.trim()) else {
+        d.net_down = .None
+        d.net_up = .None
+        d.net_last_valid = false
+        return false
+    }
+    let same_iface = d.net_last_iface == d.net_interface
+    let rate = data_traffic_rate(d.net_last_valid, same_iface, d.net_last_ms, now_ms, d.net_last_rx, d.net_last_tx, rx, tx)
+    if rate is .Some(r) {
+        d.net_down = .Some(r.0)
+        d.net_up = .Some(r.1)
+    } else {
+        d.net_down = .None
+        d.net_up = .None
+    }
+    d.net_last_ms = now_ms
+    d.net_last_rx = rx
+    d.net_last_tx = tx
+    d.net_last_iface = d.net_interface.clone()
+    d.net_last_valid = true
+    true
+}
+
+// ---------- audio (PipeWire via pactl) ----------
+
+priv fn data_pactl_volume(vol: Option<std.json.Value>) -> Option<f64> {
+    let .Some(v) = vol else { return .None }
+    let .Object { values, .. } = v else { return .None }
+    if values.len() == 0 { return .None }
+    let ch = values[0]
+    let .Some(val) = ch.get_view("value") else { return .None }
+    let .Some(raw) = val.as_u64() else { return .None }
+    .Some(data_clamp01(raw.to_f64() / 65536.0))
+}
+
+priv fn data_audio_fetch() -> Option<DataAudioSnapshot> needs { std.sys.Process } {
+    let info_args = ["pactl", "-f", "json", "info"].to_vec()
+    let .Some(info_text) = data_run_capture(info_args, 500u64) else { return .None }
+    let info = std.json.decode<DataPactlInfo>(info_text) catch { std.json.Bad { .. } => return .None }
+    // One combined list call instead of separate sinks/sources/source-outputs spawns.
+    let list_args = ["pactl", "-f", "json", "list"].to_vec()
+    let .Some(list_text) = data_run_capture(list_args, 1000u64) else { return .None }
+    let list = std.json.decode<DataPactlList>(list_text) catch { std.json.Bad { .. } => return .None }
+    .Some(DataAudioSnapshot {
+        default_sink_name: info.default_sink_name ?? "",
+        default_source_name: info.default_source_name ?? "",
+        sinks: list.sinks,
+        sources: list.sources,
+        source_outputs: list.source_outputs,
+    })
+}
+
+priv fn data_audio_clear(mut a: AudioState) {
+    a.available = false
+    a.sink_id = ""
+    a.sink_description = ""
+    a.volume = 0.0
+    a.muted = false
+    a.sinks.clear()
+    a.mic_available = false
+    a.mic_description = ""
+    a.mic_muted = false
+    a.recording = false
+    a.mic_id = ""
+    a.mic_volume = 0.0
+    a.sources.clear()
+    a.sink_indices.clear()
+    a.sink_volumes.clear()
+    a.sink_mutes.clear()
+    a.source_indices.clear()
+    a.source_volumes.clear()
+    a.source_mutes.clear()
+}
+
+priv fn data_audio_refresh_impl(mut a: AudioState) needs { std.sys.Process } {
+    let snapshot_opt = data_audio_fetch()
+    let .Some(snap) = snapshot_opt else {
+        data_audio_clear(mut a)
+        return
+    }
+    a.sinks.clear()
+    a.sink_indices.clear()
+    a.sink_volumes.clear()
+    a.sink_mutes.clear()
+    for s in snap.sinks {
+        let .Some(name_view) = s.name else { continue }
+        let name = name_view.clone()
+        let desc = if s.description is .Some(d) { d.clone() } else { name.clone() }
+        let idx = s.index ?? 0i64
+        let mute = s.mute ?? false
+        let vol = data_pactl_volume(s.volume) ?? 0.0
+        a.sinks.push(AudioSink { id: name, description: desc })
+        a.sink_indices.push(idx)
+        a.sink_volumes.push(vol)
+        a.sink_mutes.push(mute)
+    }
+    a.available = false
+    a.sink_id = ""
+    a.sink_description = ""
+    a.volume = 0.0
+    a.muted = false
+    for i in 0..a.sinks.len() {
+        if a.sinks[i].id == snap.default_sink_name {
+            a.available = true
+            a.sink_id = a.sinks[i].id.clone()
+            a.sink_description = a.sinks[i].description.clone()
+            a.volume = a.sink_volumes[i]
+            a.muted = a.sink_mutes[i]
+            break
+        }
+    }
+
+    a.sources.clear()
+    a.source_indices.clear()
+    a.source_volumes.clear()
+    a.source_mutes.clear()
+    let mic_found = false
+    let mic_id = ""
+    let mic_desc = ""
+    let mic_muted = false
+    let mic_vol = 0.0
+    let mic_index: i64 = -1
+    for s in snap.sources {
+        let .Some(name_view) = s.name else { continue }
+        let name = name_view.clone()
+        let desc = if s.description is .Some(d) { d.clone() } else { name.clone() }
+        let idx = s.index ?? 0i64
+        let mute = s.mute ?? false
+        let vol = data_pactl_volume(s.volume) ?? 0.0
+        if !name.ends_with(".monitor") {
+            a.sources.push(AudioSink { id: name.clone(), description: desc.clone() })
+            a.source_indices.push(idx)
+            a.source_volumes.push(vol)
+            a.source_mutes.push(mute)
+        }
+        if name == snap.default_source_name {
+            mic_found = true
+            mic_id = name.clone()
+            mic_desc = desc.clone()
+            mic_muted = mute
+            mic_vol = vol
+            mic_index = idx
+        }
+    }
+    a.mic_available = mic_found
+    a.mic_id = mic_id
+    a.mic_description = mic_desc
+    a.mic_muted = mic_muted
+    a.mic_volume = mic_vol
+    let rec = false
+    if mic_found && !mic_muted && mic_index >= 0 {
+        for so in snap.source_outputs {
+            if so.source is .Some(src_idx) && src_idx == mic_index {
+                let corked = so.corked ?? false
+                let state_ok = true
+                if so.state is .Some(st) {
+                    if st == "CORKED" || st == "ERROR" { state_ok = false }
+                }
+                if !corked && state_ok {
+                    rec = true
+                    break
+                }
+            }
+        }
+    }
+    a.recording = rec
+}
+
+pub fn data.refresh_audio(mut a: AudioState) needs { std.sys.Process } {
+    data_audio_refresh_impl(mut a)
+}
+
+priv fn data_audio_target(a: AudioState) -> str {
+    if a.sink_id.is_empty() { "@DEFAULT_SINK@" } else { a.sink_id.clone() }
+}
+
+pub fn data.toggle_mute(mut d: SystemData) needs { std.sys.Process } {
+    if !d.audio.available { return }
+    let id = d.audio.sink_id.clone()
+    data_toggle_sink_mute_impl(mut d, id)
+}
+
+priv fn data_toggle_sink_mute_impl(mut d: SystemData, sink_id: str) needs { std.sys.Process } {
+    if sink_id.is_empty() && !d.audio.available { return }
+    let target = if sink_id.is_empty() { data_audio_target(d.audio) } else { sink_id.clone() }
+    let args = ["pactl", "set-sink-mute", target.clone(), "toggle"].to_vec()
+    if data_run_ok(args, 1000u64) {
+        let default_id = d.audio.sink_id.clone()
+        if sink_id.is_empty() || sink_id == default_id {
+            if !default_id.is_empty() && d.audio.available {
+                d.audio.muted = !d.audio.muted
+                for i in 0..d.audio.sinks.len() {
+                    if d.audio.sinks[i].id == default_id {
+                        d.audio.sink_mutes[i] = !d.audio.sink_mutes[i]
+                        break
+                    }
+                }
+            }
+        } else {
+            for i in 0..d.audio.sinks.len() {
+                if d.audio.sinks[i].id == sink_id {
+                    d.audio.sink_mutes[i] = !d.audio.sink_mutes[i]
+                    break
+                }
+            }
+        }
+    }
+}
+
+priv fn data_set_volume_impl(mut d: SystemData, volume: f64) -> bool needs { std.sys.Process } {
+    if !d.audio.available { return false }
+    let v = data_clamp01(volume)
+    let raw = std.f64.round(v * 65536.0).to_u64()
+    let target = data_audio_target(d.audio)
+    let args = ["pactl", "set-sink-volume", target, "${raw}"].to_vec()
+    if data_run_ok(args, 1000u64) {
+        d.audio.volume = v
+        for i in 0..d.audio.sinks.len() {
+            if d.audio.sinks[i].id == d.audio.sink_id {
+                d.audio.sink_volumes[i] = v
+                break
+            }
+        }
+        return true
+    }
+    false
+}
+
+priv fn data_step_volume_impl(mut d: SystemData, steps: i32) needs { std.sys.Process } {
+    if !d.audio.available { return }
+    let units = std.f64.round(d.audio.volume * 20.0 + steps.to_f64())
+    let v = data_clamp01(units / 20.0)
+    let _ = data_set_volume_impl(mut d, v)
+}
+
+priv fn data_set_default_sink_impl(mut d: SystemData, sink_id: str) needs { std.sys.Process } {
+    if sink_id.is_empty() { return }
+    let exists = false
+    for i in 0..d.audio.sinks.len() {
+        if d.audio.sinks[i].id == sink_id {
+            exists = true
+            break
+        }
+    }
+    if !exists { return }
+    let args = ["pactl", "set-default-sink", sink_id.clone()].to_vec()
+    if !data_run_ok(args, 1000u64) { return }
+    for i in 0..d.audio.sinks.len() {
+        if d.audio.sinks[i].id == sink_id {
+            d.audio.available = true
+            d.audio.sink_id = d.audio.sinks[i].id.clone()
+            d.audio.sink_description = d.audio.sinks[i].description.clone()
+            d.audio.volume = d.audio.sink_volumes[i]
+            d.audio.muted = d.audio.sink_mutes[i]
+            break
+        }
+    }
+}
+
+priv fn data_toggle_mic_mute_impl(mut d: SystemData) needs { std.sys.Process } {
+    if !d.audio.mic_available { return }
+    let target = if d.audio.mic_id.is_empty() { "@DEFAULT_SOURCE@" } else { d.audio.mic_id.clone() }
+    let args = ["pactl", "set-source-mute", target, "toggle"].to_vec()
+    if data_run_ok(args, 1000u64) {
+        d.audio.mic_muted = !d.audio.mic_muted
+        let id = d.audio.mic_id.clone()
+        for i in 0..d.audio.sources.len() {
+            if d.audio.sources[i].id == id {
+                d.audio.source_mutes[i] = !d.audio.source_mutes[i]
+                break
+            }
+        }
+        if d.audio.mic_muted {
+            d.audio.recording = false
+        }
+    }
+}
+
+priv fn data_set_default_source_impl(mut d: SystemData, source_id: str) needs { std.sys.Process } {
+    if source_id.is_empty() { return }
+    let exists = false
+    for i in 0..d.audio.sources.len() {
+        if d.audio.sources[i].id == source_id { exists = true; break }
+    }
+    if !exists { return }
+    let args = ["pactl", "set-default-source", source_id.clone()].to_vec()
+    if !data_run_ok(args, 1000u64) { return }
+    for i in 0..d.audio.sources.len() {
+        if d.audio.sources[i].id == source_id {
+            d.audio.mic_available = true
+            d.audio.mic_id = d.audio.sources[i].id.clone()
+            d.audio.mic_description = d.audio.sources[i].description.clone()
+            d.audio.mic_volume = d.audio.source_volumes[i]
+            d.audio.mic_muted = d.audio.source_mutes[i]
+            if d.audio.mic_muted { d.audio.recording = false }
+            break
+        }
+    }
+}
+
+// ---------- audio popup ----------
+
+priv fn data_list_height(count: u64) -> f64 {
+    if count == 0 { return 0.0 }
+    count.to_f64() * DATA_ITEM_H + (count - 1).to_f64() * DATA_ITEM_GAP
+}
+
+priv fn data_audio_popup_height(count: u64) -> f64 {
+    DATA_LIST_Y + data_list_height(count) + DATA_PAD
+}
+
+pub fn data.audio_popup_size(d: SystemData) -> Size {
+    Size { w: DATA_POPUP_W, h: data_audio_popup_height(d.audio.sinks.len()) }
+}
+
+priv fn data_truncate_32(s: str) -> str {
+    if s.len() <= 32 { return s.clone() }
+    let cut = s.floor_char_boundary(31)
+    let out = s[0..cut].clone()
+    out.push("…")
+    out
+}
+
+priv fn data_audio_row_at(count: u64, y: f64) -> i32 {
+    if y < DATA_LIST_Y { return -1 }
+    let rel = y - DATA_LIST_Y
+    let step = DATA_ITEM_H + DATA_ITEM_GAP
+    let idx = std.f64.floor(rel / step).to_i64()
+    if idx < 0 { return -1 }
+    let within = rel - idx.to_f64() * step
+    if within >= DATA_ITEM_H { return -1 }
+    if idx.to_u64() >= count { return -1 }
+    idx.to_i32()
+}
+
+priv fn data_audio_row_index(d: SystemData, y: f64) -> i32 {
+    data_audio_row_at(d.audio.sinks.len(), y)
+}
+
+priv fn data_audio_popup_hover(d: SystemData) -> i32 {
+    d.audio.popup_hover
+}
+
+priv fn data_audio_hover_at(d: SystemData, x: f64, y: f64) -> i32 {
+    if y >= DATA_ROW_Y && y <= DATA_ROW_Y + DATA_ROW_H {
+        if x >= DATA_PAD && x < DATA_PAD + DATA_SLIDER_W { return 0 }
+        if x >= DATA_MUTE_X && x <= DATA_MUTE_X + DATA_MUTE_W { return 1 }
+    }
+    let row = data_audio_row_index(d, y)
+    if row >= 0 { return 2 + row }
+    -1
+}
+
+pub fn data.draw_audio_popup(p: Painter, d: SystemData, theme: Theme) needs { UiC } {
+    let sz = data.audio_popup_size(d)
+    ui.rect(p, 0.0, 0.0, sz.w, sz.h, theme.popup)
+    ui.border(p, 0.0, 0.0, sz.w, sz.h, theme.border, 1.0)
+    ui.text(p, theme, DATA_PAD, DATA_TITLE_Y, "Audio output", theme.font_size, theme.bright, false, false)
+    let desc = if d.audio.available { d.audio.sink_description.clone() } else { "No output available" }
+    ui.text_elide(p, theme, DATA_PAD, DATA_DESC_Y, DATA_CONTENT_W, desc, 12.0, theme.dim, false, false)
+
+    // Slider 208x26 at (14,73).
+    let track_x = DATA_PAD
+    let track_w = DATA_SLIDER_W
+    let row_mid = DATA_ROW_Y + DATA_ROW_H / 2.0
+    ui.rect(p, track_x, row_mid - 1.5, track_w, 3.0, theme.attention)
+    let ratio = data_clamp01(d.audio.volume)
+    ui.rect(p, track_x, row_mid - 1.5, track_w * ratio, 3.0, theme.text)
+    let handle_x = track_x + (track_w - 8.0) * ratio
+    ui.rect(p, handle_x, DATA_ROW_Y + (DATA_ROW_H - 16.0) / 2.0, 8.0, 16.0, theme.text)
+
+    // Mute/value button 84x26 at x=232.
+    let hovered_mute = data_audio_popup_hover(d) == 1
+    let mute_selected = d.audio.muted
+    if mute_selected {
+        ui.rect(p, DATA_MUTE_X, DATA_ROW_Y, DATA_MUTE_W, DATA_ROW_H, theme.selected)
+    } else if hovered_mute {
+        ui.rect(p, DATA_MUTE_X, DATA_ROW_Y, DATA_MUTE_W, DATA_ROW_H, theme.hover)
+    }
+    let mute_label = if d.audio.muted {
+        "Unmute"
+    } else {
+        let pct = std.f64.round(data_clamp01(d.audio.volume) * 100.0).to_u64()
+        "${pct}%"
+    }
+    let mute_w = ui.text_width(p, theme, mute_label, theme.font_size, false, false)
+    ui.text(p, theme, DATA_MUTE_X + (DATA_MUTE_W - mute_w) / 2.0, DATA_ROW_Y + (DATA_ROW_H - 18.0) / 2.0, mute_label, theme.font_size, theme.text, false, false)
+
+    ui.rect(p, DATA_PAD, DATA_SEP_Y, DATA_CONTENT_W, DATA_SEP_H, theme.border)
+
+    for i in 0..d.audio.sinks.len() {
+        let row_y = DATA_LIST_Y + i.to_f64() * (DATA_ITEM_H + DATA_ITEM_GAP)
+        let sink = d.audio.sinks[i]
+        let selected = d.audio.available && sink.id == d.audio.sink_id
+        let hovered = data_audio_popup_hover(d) == 2 + i.to_i32()
+        if selected {
+            ui.rect(p, DATA_PAD, row_y, DATA_CONTENT_W, DATA_ITEM_H, theme.selected)
+        } else if hovered {
+            ui.rect(p, DATA_PAD, row_y, DATA_CONTENT_W, DATA_ITEM_H, theme.hover)
+        }
+        let label = if selected { "• " } else { "  " }
+        label.push(data_truncate_32(sink.description))
+        ui.text(p, theme, DATA_PAD + 8.0, row_y + (DATA_ITEM_H - 18.0) / 2.0, label, theme.font_size, theme.text, false, false)
+    }
+}
+
+priv fn data_audio_finish_drag(mut d: SystemData, commit: bool) needs { std.sys.Process } {
+    if !d.audio.popup_dragging { return }
+    let start = data_clamp01(d.audio.popup_drag_volume)
+    let target = if commit && d.audio.available { data_clamp01(d.audio.volume) } else { start }
+    d.audio.popup_dragging = false
+    if !d.audio.available {
+        d.audio.volume = start
+        return
+    }
+    if !data_set_volume_impl(mut d, target) {
+        d.audio.volume = start
+        let _ = data_set_volume_impl(mut d, start)
+        d.audio.volume = start
+    }
+}
+
+priv fn data_audio_popup_event_impl(mut d: SystemData, ev: Event, size: Size, mut actions: Actions) -> bool needs { std.sys.Process } {
+    let _ = size
+    if ev.kind is .Key {
+        if ev.key == DATA_KEY_ESCAPE {
+            data_audio_finish_drag(mut d, false)
+            d.audio.popup_hover = -1
+            d.audio.popup_dragging = false
+            return true
+        }
+        return false
+    }
+    if ev.kind is .Leave {
+        data_audio_finish_drag(mut d, true)
+        d.audio.popup_hover = -1
+        d.audio.popup_dragging = false
+        return false
+    }
+    if ev.kind is .Move {
+        d.audio.popup_hover = data_audio_hover_at(d, ev.x, ev.y)
+        if d.audio.popup_dragging && d.audio.available {
+            d.audio.volume = data_clamp01((ev.x - DATA_PAD) / DATA_SLIDER_W)
+        }
+        return false
+    }
+    if ev.kind is .Release {
+        data_audio_finish_drag(mut d, true)
+        return false
+    }
+    if ev.kind is .Press {
+        if ev.button != 1 { return false }
+        d.audio.popup_hover = data_audio_hover_at(d, ev.x, ev.y)
+        if ev.y >= DATA_ROW_Y && ev.y <= DATA_ROW_Y + DATA_ROW_H {
+            if ev.x >= DATA_PAD && ev.x < DATA_PAD + DATA_SLIDER_W {
+                if d.audio.available {
+                    d.audio.popup_dragging = true
+                    d.audio.popup_drag_volume = d.audio.volume
+                    let v = data_clamp01((ev.x - DATA_PAD) / DATA_SLIDER_W)
+                    let _ = data_set_volume_impl(mut d, v)
+                }
+                return false
+            }
+            if ev.x >= DATA_MUTE_X && ev.x <= DATA_MUTE_X + DATA_MUTE_W {
+                if d.audio.available {
+                    let id = d.audio.sink_id.clone()
+                    data_toggle_sink_mute_impl(mut d, id)
+                }
+                return false
+            }
+        }
+        let row = data_audio_row_index(d, ev.y)
+        if row >= 0 {
+            let idx = row.to_u64()
+            let id = d.audio.sinks[idx].id.clone()
+            data_set_default_sink_impl(mut d, id)
+        }
+        return false
+    }
+    false
+}
+
+// ---------- change signatures (avoid idle repaints) ----------
+
+priv fn data_state_sig(d: SystemData) -> str {
+    let s = std.text.with_capacity(512u64)
+    s.push(if d.available { "1|" } else { "0|" })
+    s.push(match d.cpu { .Some(v) => "${v}|", .None => "-|" })
+    s.push(match d.memory_percent { .Some(v) => "${v}|", .None => "-|" })
+    std.text.push_u64(mut s, d.memory_used)
+    s.push("|")
+    std.text.push_u64(mut s, d.memory_total)
+    s.push("|")
+    s.push(match d.disk_percent { .Some(v) => "${v}|", .None => "-|" })
+    std.text.push_u64(mut s, d.disk_used)
+    s.push("|")
+    std.text.push_u64(mut s, d.disk_total)
+    s.push("|")
+    std.text.push_u64(mut s, d.disk_free)
+    s.push("|")
+    s.push(d.net_interface)
+    s.push("|")
+    s.push(d.net_state)
+    s.push("|")
+    for a in d.net_addresses {
+        s.push(a)
+        s.push(",")
+    }
+    s.push("|")
+    s.push(match d.net_down { .Some(v) => "${v}", .None => "-" })
+    s.push("|")
+    s.push(match d.net_up { .Some(v) => "${v}", .None => "-" })
+    s.push("|")
+    s.push(match d.gpu { .Some(v) => "${v}|", .None => "-|" })
+    for t in d.temperatures {
+        s.push(t.label)
+        s.push(":")
+        std.text.push_i64(mut s, t.celsius)
+        s.push(",")
+    }
+    s.push("|")
+    for sample in d.samples {
+        s.push(match sample.cpu { .Some(v) => "${v}", .None => "-" })
+        s.push("/")
+        s.push(match sample.gpu { .Some(v) => "${v}", .None => "-" })
+        s.push("/")
+        s.push(match sample.memory_percent { .Some(v) => "${v}", .None => "-" })
+        s.push("/")
+        s.push(match sample.down { .Some(v) => "${v}", .None => "-" })
+        s.push("/")
+        s.push(match sample.up { .Some(v) => "${v}", .None => "-" })
+        s.push(";")
+    }
+    s.push("|")
+    let a = d.audio
+    s.push(if a.available { "1" } else { "0" })
+    s.push("|")
+    s.push(a.sink_id)
+    s.push("|")
+    s.push(a.sink_description)
+    s.push("|")
+    std.text.push_i64(mut s, std.f64.round(a.volume * 10000.0).to_i64())
+    s.push("|")
+    s.push(if a.muted { "1" } else { "0" })
+    s.push("|")
+    for sink in a.sinks {
+        s.push(sink.id)
+        s.push(":")
+        s.push(sink.description)
+        s.push(",")
+    }
+    s.push("|")
+    s.push(if a.mic_available { "1" } else { "0" })
+    s.push("|")
+    s.push(a.mic_description)
+    s.push("|")
+    s.push(if a.mic_muted { "1" } else { "0" })
+    s.push("|")
+    s.push(if a.recording { "1" } else { "0" })
+    s.push("|")
+    s.push(a.mic_id)
+    s.push("|")
+    std.text.push_i64(mut s, std.f64.round(a.mic_volume * 10000.0).to_i64())
+    s.push("|")
+    for src in a.sources {
+        s.push(src.id)
+        s.push(":")
+        s.push(src.description)
+        s.push(",")
+    }
+    s
+}
+
+priv fn data_hypr_sig(h: HyprState) -> str {
+    let s = std.text.with_capacity(512u64)
+    s.push(if h.available { "1|" } else { "0|" })
+    s.push(h.active_window_address)
+    s.push("|")
+    s.push(h.active_window_title)
+    s.push("|")
+    s.push(h.active_window_class)
+    s.push("|")
+    std.text.push_i64(mut s, h.active_window_workspace_id)
+    s.push("|")
+    s.push(h.active_monitor)
+    s.push("|")
+    for w in h.workspaces {
+        std.text.push_i64(mut s, w.id)
+        s.push(":")
+        s.push(w.name)
+        s.push(":")
+        s.push(w.monitor)
+        s.push(":")
+        std.text.push_i64(mut s, w.monitor_id)
+        s.push(if w.active { "A" } else { "-" })
+        s.push(if w.urgent { "U" } else { "-" })
+        s.push(if w.focused { "F" } else { "-" })
+        std.text.push_u64(mut s, w.windows)
+        s.push(":")
+        s.push(w.last_window)
+        s.push(";")
+    }
+    s.push("|")
+    for w in h.windows {
+        s.push(w.address)
+        s.push(":")
+        s.push(w.title)
+        s.push(":")
+        s.push(w.class)
+        s.push(":")
+        std.text.push_i64(mut s, w.workspace_id)
+        s.push(":")
+        std.text.push_i64(mut s, w.monitor_id)
+        s.push(if w.hidden { "H" } else { "-" })
+        s.push(if w.floating { "L" } else { "-" })
+        std.text.push_i64(mut s, w.pid)
+        s.push(";")
+    }
+    s.push("|")
+    for m in h.monitors {
+        std.text.push_i64(mut s, m.id)
+        s.push(":")
+        s.push(m.name)
+        s.push(":")
+        s.push(m.description)
+        s.push(":")
+        std.text.push_i64(mut s, m.width)
+        s.push(":")
+        std.text.push_i64(mut s, m.height)
+        s.push(":")
+        std.text.push_i64(mut s, m.x)
+        s.push(":")
+        std.text.push_i64(mut s, m.y)
+        s.push(if m.focused { "F" } else { "-" })
+        std.text.push_i64(mut s, m.active_workspace_id)
+        s.push(":")
+        s.push(m.active_workspace_name)
+        s.push(":")
+        s.push(m.special_workspace_name)
+        s.push(";")
+    }
+    s
+}
+
+// ---------- SystemData lifecycle ----------
+
+priv fn data_empty_audio() -> AudioState {
+    AudioState {
+        available: false,
+        sink_id: "",
+        sink_description: "",
+        volume: 0.0,
+        muted: false,
+        sinks: [],
+        mic_available: false,
+        mic_description: "",
+        mic_muted: false,
+        recording: false,
+        mic_id: "",
+        mic_volume: 0.0,
+        sources: [],
+        sink_indices: [],
+        sink_volumes: [],
+        sink_mutes: [],
+        source_indices: [],
+        source_volumes: [],
+        source_mutes: [],
+        popup_hover: -1,
+        popup_dragging: false,
+        popup_drag_volume: 0.0,
+    }
+}
+
+priv fn data_system_init_impl(now_ms: i64) -> SystemData needs { std.sys.Fs, std.sys.Process } {
+    let initial_ok = false
+    let d = SystemData {
+        available: false,
+        cpu: .None,
+        memory_percent: .None,
+        memory_used: 0u64,
+        memory_total: 0u64,
+        disk_percent: .None,
+        disk_used: 0u64,
+        disk_total: 0u64,
+        disk_free: 0u64,
+        net_interface: "Ethernet",
+        net_state: "disconnected",
+        net_addresses: [],
+        net_down: .None,
+        net_up: .None,
+        gpu: .None,
+        temperatures: [],
+        samples: [],
+        audio: data_empty_audio(),
+        last_sample_ms: -1i64,
+        next_sample_ms: now_ms + 250i64,
+        next_net_ms: now_ms + DATA_NET_MS,
+        next_audio_ms: now_ms + DATA_AUDIO_MS,
+        cpu_prev_total: 0u64,
+        cpu_prev_idle: 0u64,
+        cpu_prev_valid: false,
+        net_last_ms: 0i64,
+        net_last_rx: 0u64,
+        net_last_tx: 0u64,
+        net_last_iface: "",
+        net_last_valid: false,
+        changed: false,
+    }
+    let cpu0 = data_cpu_times()
+    if cpu0 is .Some(t) {
+        d.cpu_prev_total = t.0
+        d.cpu_prev_idle = t.1
+        d.cpu_prev_valid = true
+        initial_ok = true
+    }
+    if data_memory_usage() is .Some(m) {
+        d.memory_used = m.0
+        d.memory_total = m.1
+        d.memory_percent = data_percent_u8(m.0, m.1)
+        initial_ok = true
+    }
+    if data_disk_usage() is .Some(dk) {
+        d.disk_used = dk.0
+        d.disk_total = dk.1
+        d.disk_free = dk.2
+        d.disk_percent = data_percent_u8(dk.0, dk.0 + dk.2)
+        initial_ok = true
+    }
+    let hw = data_hardware_readings()
+    d.temperatures = hw.0
+    d.gpu = hw.1
+    if d.temperatures.len() > 0u64 || d.gpu is .Some(_) {
+        initial_ok = true
+    }
+    let net = data_network_select()
+    d.net_interface = net.0
+    d.net_state = net.1
+    d.net_addresses = net.2
+    data_audio_refresh_impl(mut d.audio)
+    if initial_ok {
+        d.available = true
+        d.last_sample_ms = now_ms
+    }
+    d
+}
+
+priv fn data_refresh_memory_disk(mut d: SystemData) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let got_reading = false
+    if data_memory_usage() is .Some(m) {
+        d.memory_used = m.0
+        d.memory_total = m.1
+        d.memory_percent = data_percent_u8(m.0, m.1)
+        got_reading = true
+    } else {
+        d.memory_used = 0u64
+        d.memory_total = 0u64
+        d.memory_percent = .None
+    }
+    if data_disk_usage() is .Some(dk) {
+        d.disk_used = dk.0
+        d.disk_total = dk.1
+        d.disk_free = dk.2
+        d.disk_percent = data_percent_u8(dk.0, dk.0 + dk.2)
+        got_reading = true
+    } else {
+        d.disk_used = 0u64
+        d.disk_total = 0u64
+        d.disk_free = 0u64
+        d.disk_percent = .None
+    }
+    got_reading
+}
+
+priv fn data_system_tick_impl(mut d: SystemData, now_ms: i64) needs { std.sys.Fs, std.sys.Process } {
+    d.changed = false
+    let due = now_ms >= d.next_net_ms || now_ms >= d.next_audio_ms || now_ms >= d.next_sample_ms || (d.available && d.last_sample_ms >= 0i64 && now_ms >= d.last_sample_ms && now_ms - d.last_sample_ms > DATA_STALE_MS)
+    if !due { return }
+    let before = data_state_sig(d)
+    if now_ms >= d.next_net_ms {
+        let net = data_network_select()
+        d.net_interface = net.0
+        d.net_state = net.1
+        d.net_addresses = net.2
+        d.next_net_ms = now_ms + DATA_NET_MS
+    }
+    if now_ms >= d.next_audio_ms {
+        data_audio_refresh_impl(mut d.audio)
+        d.next_audio_ms = now_ms + DATA_AUDIO_MS
+    }
+    if now_ms >= d.next_sample_ms {
+        let got_cpu = data_cpu_sample(mut d)
+        let got_memory_disk = data_refresh_memory_disk(mut d)
+        let hw = data_hardware_readings()
+        d.temperatures = hw.0
+        d.gpu = hw.1
+        let got_hw = d.temperatures.len() > 0u64 || d.gpu is .Some(_)
+        let got_traffic = data_update_traffic(mut d, now_ms)
+        if got_cpu || got_memory_disk || got_hw || got_traffic {
+            d.samples.push(Sample {
+                cpu: d.cpu,
+                gpu: d.gpu,
+                memory_percent: d.memory_percent,
+                down: d.net_down,
+                up: d.net_up,
+            })
+            if d.samples.len() > 30u64 {
+                d.samples.drop_front(d.samples.len() - 30u64)
+            }
+            d.last_sample_ms = now_ms
+            d.available = true
+        }
+        d.next_sample_ms = now_ms + DATA_STATS_MS
+    }
+    if d.last_sample_ms >= 0i64 && now_ms >= d.last_sample_ms {
+        if now_ms - d.last_sample_ms > DATA_STALE_MS {
+            d.available = false
+        }
+    }
+    d.changed = data_state_sig(d) != before
+}
+
+
+// ---------- public dotted wrappers ----------
+
+pub fn data.init(now_ms: i64) -> SystemData needs { std.sys.Fs, std.sys.Process } {
+    data_system_init_impl(now_ms)
+}
+
+pub fn data.tick(mut d: SystemData, now_ms: i64) needs { std.sys.Fs, std.sys.Process } {
+    data_system_tick_impl(mut d, now_ms)
+}
+
+pub fn data.toggle_sink_mute(mut d: SystemData, sink_id: str) needs { std.sys.Process } {
+    data_toggle_sink_mute_impl(mut d, sink_id)
+}
+
+pub fn data.set_volume(mut d: SystemData, volume: f64) needs { std.sys.Process } {
+    let _ = data_set_volume_impl(mut d, volume)
+}
+
+pub fn data.step_volume(mut d: SystemData, steps: i32) needs { std.sys.Process } {
+    data_step_volume_impl(mut d, steps)
+}
+
+pub fn data.set_default_sink(mut d: SystemData, sink_id: str) needs { std.sys.Process } {
+    data_set_default_sink_impl(mut d, sink_id)
+}
+
+pub fn data.toggle_mic_mute(mut d: SystemData) needs { std.sys.Process } {
+    data_toggle_mic_mute_impl(mut d)
+}
+
+pub fn data.set_default_source(mut d: SystemData, source_id: str) needs { std.sys.Process } {
+    data_set_default_source_impl(mut d, source_id)
+}
+
+pub fn data.audio_popup_event(mut d: SystemData, ev: Event, size: Size, mut actions: Actions) -> bool needs { std.sys.Process } {
+    data_audio_popup_event_impl(mut d, ev, size, mut actions)
+}
+
+priv fn data_close_audio_popup_impl(mut d: SystemData) needs { std.sys.Process } {
+    if d.audio.popup_dragging {
+        data_audio_finish_drag(mut d, false)
+    }
+    d.audio.popup_hover = -1
+    d.audio.popup_dragging = false
+    d.audio.popup_drag_volume = 0.0
+}
+
+pub fn data.close_audio_popup(mut d: SystemData) needs { std.sys.Process } {
+    data_close_audio_popup_impl(mut d)
+}
+
+// ---------- Hyprland ----------
+
+priv fn data_hypr_paths() -> Option<(str, str)> needs { std.sys.Env } {
+    let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    if runtime.is_empty() { return .None }
+    let sig = std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") ?? ""
+    if sig.is_empty() { return .None }
+    let base = runtime.clone()
+    base.push("/hypr/")
+    base.push(sig)
+    let cmd = base.clone()
+    cmd.push("/.socket.sock")
+    let event = base.clone()
+    event.push("/.socket2.sock")
+    .Some((cmd, event))
+}
+
+priv fn data_hypr_remaining_ms(deadline_ns: u64) -> i32 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns { return 0 }
+    let rem = (deadline_ns - now + 999_999u64) / 1_000_000u64
+    if rem > 2_147_483_647u64 { return 2_147_483_647i32 }
+    rem.to_i32()
+}
+
+priv fn data_hypr_deadline_ms(ms: u64) -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() + ms * 1_000_000u64
+}
+
+priv fn data_hypr_backoff_ms(base_ms: i64, failures: u64) -> i64 {
+    if failures <= 1u64 { return base_ms }
+    let ms = base_ms
+    let n = 1u64
+    while n < failures && ms < DATA_HYPR_BACKOFF_CAP_MS {
+        ms *= 2i64
+        n += 1u64
+    }
+    if ms > DATA_HYPR_BACKOFF_CAP_MS { return DATA_HYPR_BACKOFF_CAP_MS }
+    ms
+}
+
+priv fn data_hypr_wait_fd(fd: std.os.Fd, events: i16, deadline_ns: u64) -> i16 needs { std.os.Libc, std.sys.Clock } {
+    loop {
+        let timeout_ms = data_hypr_remaining_ms(deadline_ns)
+        if timeout_ms <= 0 { return 0 }
+        let batch = std.os.poll_batch_fd(std.os.Fd.borrow(fd), events)
+        let ready = try { std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), timeout_ms)? } catch { std.os.Errno { code } => {
+            if code == std.os.EINTR { continue }
+            return -1
+        } }
+        if ready < 0 { return -1 }
+        if ready == 0 { return 0 }
+        return batch.items[0].revents
+    }
+}
+
+priv fn data_hypr_write_all(fd: std.os.Fd, bytes: [u8], deadline_ns: u64) -> bool needs { std.os.Libc, std.sys.Clock } {
+    let offset = 0u64
+    while offset < bytes.len() {
+        let n = try { std.os.send(fd, bytes[offset..bytes.len()])? } catch { std.os.Errno { code } => {
+            if code == std.os.EAGAIN {
+                let rev = data_hypr_wait_fd(fd, std.os.POLLOUT, deadline_ns)
+                if rev <= 0 { return false }
+                if (rev & (std.os.POLLERR | std.os.POLLHUP)) != 0 { return false }
+                continue
+            }
+            return false
+        } }
+        if n == 0u64 { return false }
+        offset += n
+    }
+    true
+}
+
+priv fn data_hypr_read_all(fd: std.os.Fd, deadline_ns: u64) -> Option<str> needs { std.os.Libc, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    let chunk: [u8; 8192] = [0; 8192]
+    loop {
+        let rev = data_hypr_wait_fd(fd, std.os.POLLIN, deadline_ns)
+        if rev <= 0 { return .None }
+        if (rev & std.os.POLLERR) != 0 { return .None }
+        if (rev & (std.os.POLLIN | std.os.POLLHUP)) == 0 { return .None }
+        let n = try { std.os.recv(fd, mut chunk)? } catch { std.os.Errno { code } => {
+            if code == std.os.EAGAIN { continue }
+            return .None
+        } }
+        if n == 0u64 { break }
+        if out.len() + n > DATA_HYPR_MAX_RESPONSE { return .None }
+        out.push_bytes(chunk[0..n])
+    }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+priv fn data_hypr_request(path: str, command: str, deadline_ns: u64) -> Option<str> needs { std.os.Libc, std.sys.Clock } {
+    let fd = try { std.os.unix_connect_nonblocking(path)? } catch { std.os.Errno { .. } => return .None }
+    defer std.os.close_quiet(move fd)
+    let payload = std.bytes.of_str(command)
+    if !data_hypr_write_all(fd, payload.view_of(), deadline_ns) { return .None }
+    data_hypr_read_all(fd, deadline_ns)
+}
+
+priv fn data_hypr_event_connect(path: str) -> i32 needs { std.os.Libc } {
+    let fd = try { std.os.unix_connect_nonblocking(path)? } catch { std.os.Errno { .. } => return -1 }
+    std.os.into_raw(move fd)
+}
+
+priv fn data_hypr_close_fd(raw: i32) needs { std.os.Libc } {
+    if raw >= 0 {
+        let fd = std.os.from_raw(raw)
+        std.os.close_quiet(move fd)
+    }
+}
+
+priv fn data_find_nl(s: str) -> Option<u64> {
+    let at = s.find("\n") catch { std.NotFound { .. } => return .None }
+    .Some(at)
+}
+
+priv fn data_hypr_event_base(ev: str) -> str {
+    if ev.len() > 2u64 && ev.ends_with("v2") {
+        return ev[0..ev.len() - 2u64].clone()
+    }
+    ev.clone()
+}
+
+priv fn data_hypr_handle_event(mut h: HyprState, line: str) -> bool {
+    let cut = line.find(">>") catch { std.NotFound { .. } => return false }
+    let ev = line[0..cut].trim().clone()
+    let payload = line[cut + 2..line.len()].trim().clone()
+    let base = data_hypr_event_base(ev)
+    if base == "urgent" || base == "window.urgent" || base.ends_with(".urgent") {
+        if !payload.is_empty() {
+            let exists = false
+            for a in h.pending_urgent {
+                if data_same_address(a, payload) {
+                    exists = true
+                    break
+                }
+            }
+            if !exists { h.pending_urgent.push(payload.clone()) }
+        }
+    }
+    if base.starts_with("workspace") || base.starts_with("window") || base.starts_with("active") || base.starts_with("focused") || base.starts_with("monitor") || base.starts_with("urgent") || base.ends_with("window") || base.ends_with("workspace") {
+        return true
+    }
+    false
+}
+
+priv fn data_hypr_event_closed(mut h: HyprState, now_ms: i64) needs { std.os.Libc } {
+    data_hypr_close_fd(h.event_fd)
+    h.event_fd = -1
+    h.event_pending = ""
+    h.next_connect_ms = now_ms + DATA_HYPR_CONNECT_MS
+    h.connect_failures = 0u64
+}
+
+priv fn data_hypr_poll_events(mut h: HyprState, now_ms: i64) -> bool needs { std.os.Libc } {
+    if h.event_fd < 0 { return false }
+    let batch = std.os.poll_batch(h.event_fd, std.os.POLLIN)
+    let ready = try { std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), 0)? } catch { std.os.Errno { code } => {
+        if code != std.os.EINTR { data_hypr_event_closed(mut h, now_ms) }
+        return false
+    } }
+    if ready <= 0 { return false }
+    let rev = batch.items[0].revents
+    if (rev & std.os.POLLERR) != 0 {
+        data_hypr_event_closed(mut h, now_ms)
+        return false
+    }
+    if (rev & (std.os.POLLIN | std.os.POLLHUP)) == 0 { return false }
+    let chunk: [u8; 8192] = [0; 8192]
+    let got = try { std.os.Libc.read(h.event_fd, mut chunk)? } catch { std.os.Errno { code } => {
+        if code == std.os.EAGAIN { return false }
+        data_hypr_event_closed(mut h, now_ms)
+        return false
+    } }
+    if got <= 0 {
+        data_hypr_event_closed(mut h, now_ms)
+        return false
+    }
+    let count = got.to_u64()
+    if count > 8192u64 {
+        data_hypr_event_closed(mut h, now_ms)
+        return false
+    }
+    let text = std.text.from_utf8_lossy(chunk[0..count])
+    if h.event_pending.len() + text.len() > DATA_HYPR_MAX_PENDING {
+        h.event_pending = ""
+    }
+    h.event_pending.push(text)
+    let changed = false
+    loop {
+        let .Some(cut) = data_find_nl(h.event_pending) else { break }
+        let line = h.event_pending[0..cut].clone()
+        let total = h.event_pending.len()
+        let rest_start = cut + 1
+        let rest = if rest_start < total { h.event_pending[rest_start..total].clone() } else { "" }
+        h.event_pending = rest
+        if data_hypr_handle_event(mut h, line) { changed = true }
+    }
+    changed
+}
+
+priv fn data_hypr_refresh_impl(mut h: HyprState, deadline_ns: u64) -> bool needs { std.os.Libc, std.sys.Clock } {
+    if h.cmd_path.is_empty() { return false }
+    let cmd_path = h.cmd_path.clone()
+    let .Some(ws_text) = data_hypr_request(cmd_path, "j/workspaces", deadline_ns) else { return false }
+    let ws_raw = std.json.decode<Vec<DataHyprWsRaw>>(ws_text) catch { std.json.Bad { .. } => return false }
+    let .Some(client_text) = data_hypr_request(cmd_path, "j/clients", deadline_ns) else { return false }
+    let client_raw = std.json.decode<Vec<DataHyprClientRaw>>(client_text) catch { std.json.Bad { .. } => return false }
+    let .Some(monitor_text) = data_hypr_request(cmd_path, "j/monitors", deadline_ns) else { return false }
+    let monitor_raw = std.json.decode<Vec<DataHyprMonitorRaw>>(monitor_text) catch { std.json.Bad { .. } => return false }
+
+    let monitors: Vec<HyprMonitor> = []
+    for m in monitor_raw {
+        let id = m.id ?? 0i64
+        let name = if m.name is .Some(v) { v.clone() } else { "" }
+        let description = if m.description is .Some(v) { v.clone() } else { "" }
+        let width = m.width ?? 0i64
+        let height = m.height ?? 0i64
+        let x = m.x ?? 0i64
+        let y = m.y ?? 0i64
+        let scale = m.scale ?? 1.0
+        let focused = m.focused ?? false
+        let active_ws_id = 0i64
+        let active_ws_name = ""
+        if m.activeWorkspace is .Some(ws) {
+            active_ws_id = ws.id ?? 0i64
+            if ws.name is .Some(v) { active_ws_name = v.clone() }
+        }
+        let special_name = ""
+        if m.specialWorkspace is .Some(ws) {
+            if ws.name is .Some(v) { special_name = v.clone() }
+        }
+        monitors.push(HyprMonitor {
+            id,
+            name,
+            description,
+            width,
+            height,
+            x,
+            y,
+            scale,
+            focused,
+            active_workspace_id: active_ws_id,
+            active_workspace_name: active_ws_name,
+            special_workspace_name: special_name,
+        })
+    }
+
+    let windows: Vec<HyprWindow> = []
+    for c in client_raw {
+        let address = if c.address is .Some(v) { v.clone() } else { "" }
+        let title = if c.title is .Some(v) { v.clone() } else { "" }
+        let class_name = if c.class_name is .Some(v) { v.clone() } else { "" }
+        let ws_id = 0i64
+        if c.workspace is .Some(ws) {
+            ws_id = ws.id ?? 0i64
+        }
+        let monitor_id = c.monitor ?? -1i64
+        let hidden = c.hidden ?? false
+        let floating = c.floating ?? false
+        let pid = c.pid ?? -1i64
+        windows.push(HyprWindow {
+            address,
+            title,
+            class: class_name,
+            workspace_id: ws_id,
+            monitor_id,
+            hidden,
+            floating,
+            pid,
+        })
+    }
+
+    let active_addr = ""
+    let active_title = ""
+    let active_class = ""
+    let active_ws_id = 0i64
+    let .Some(active_text) = data_hypr_request(cmd_path, "j/activewindow", deadline_ns) else { return false }
+    let active_raw = std.json.decode<DataHyprClientRaw>(active_text) catch { std.json.Bad { .. } => return false }
+    if active_raw.address is .Some(v) { active_addr = v.clone() }
+    if active_raw.title is .Some(v) { active_title = v.clone() }
+    if active_raw.class_name is .Some(v) { active_class = v.clone() }
+    if active_raw.workspace is .Some(ws) {
+        active_ws_id = ws.id ?? 0i64
+    }
+    if active_ws_id == 0i64 && !active_addr.is_empty() {
+        for w in windows {
+            if data_same_address(w.address, active_addr) {
+                active_ws_id = w.workspace_id
+                if active_title.is_empty() { active_title = w.title.clone() }
+                if active_class.is_empty() { active_class = w.class.clone() }
+                break
+            }
+        }
+    }
+
+    // Resolve pending urgent window addresses to their workspace.
+    for addr in h.pending_urgent {
+        let found_ws = 0i64
+        for w in windows {
+            if data_same_address(w.address, addr) {
+                found_ws = w.workspace_id
+                break
+            }
+        }
+        if found_ws != 0i64 {
+            let present = false
+            for id in h.urgent_workspaces {
+                if id == found_ws { present = true; break }
+            }
+            if !present { h.urgent_workspaces.push(found_ws) }
+        }
+    }
+    h.pending_urgent.clear()
+
+    let focused_monitor_name = ""
+    let focused_monitor_ws = 0i64
+    for m in monitors {
+        if m.focused {
+            focused_monitor_name = m.name.clone()
+            focused_monitor_ws = m.active_workspace_id
+            break
+        }
+    }
+    // Focusing a workspace clears its urgency.
+    if focused_monitor_ws != 0i64 {
+        let next_urgent: Vec<i64> = []
+        for id in h.urgent_workspaces {
+            if id != focused_monitor_ws { next_urgent.push(id) }
+        }
+        h.urgent_workspaces = next_urgent
+    }
+
+    let workspaces: Vec<HyprWorkspace> = []
+    for w in ws_raw {
+        let id = w.id ?? 0i64
+        let name = if w.name is .Some(v) { v.clone() } else { "" }
+        let monitor = if w.monitor is .Some(v) { v.clone() } else { "" }
+        let monitor_id = w.monitorID ?? -1i64
+        let last_window = if w.lastwindow is .Some(v) { v.clone() } else { "" }
+        let active = false
+        let focused = false
+        for m in monitors {
+            if m.name == monitor || (monitor_id >= 0i64 && m.id == monitor_id) {
+                active = m.active_workspace_id == id
+                focused = active && m.focused
+                break
+            }
+        }
+        let urgent = w.urgent ?? false
+        if !urgent {
+            for uid in h.urgent_workspaces {
+                if uid == id { urgent = true; break }
+            }
+        }
+        let windows_count = if w.windows is .Some(v) { v } else { 0u64 }
+        if w.windows is .None {
+            let count = 0u64
+            for win in windows {
+                if win.workspace_id == id { count += 1 }
+            }
+            windows_count = count
+        }
+        workspaces.push(HyprWorkspace {
+            id,
+            name,
+            monitor,
+            monitor_id,
+            active,
+            urgent,
+            focused,
+            windows: windows_count,
+            last_window,
+        })
+    }
+
+    // Update focused-window memory per workspace.
+    if !active_addr.is_empty() && active_ws_id != 0i64 {
+        let next_focus: Vec<DataFocusedWindow> = []
+        let replaced = false
+        for fw in h.focused_windows {
+            if fw.workspace_id == active_ws_id {
+                next_focus.push(DataFocusedWindow { workspace_id: active_ws_id, address: active_addr.clone() })
+                replaced = true
+            } else {
+                next_focus.push(DataFocusedWindow { workspace_id: fw.workspace_id, address: fw.address.clone() })
+            }
+        }
+        if !replaced {
+            next_focus.push(DataFocusedWindow { workspace_id: active_ws_id, address: active_addr.clone() })
+        }
+        h.focused_windows = next_focus
+    }
+
+    h.workspaces = workspaces
+    h.windows = windows
+    h.monitors = monitors
+    h.active_window_address = active_addr
+    h.active_window_title = active_title
+    h.active_window_class = active_class
+    h.active_window_workspace_id = active_ws_id
+    h.active_monitor = focused_monitor_name
+    h.available = true
+    true
+}
+
+priv fn data_hypr_empty(now_ms: i64) -> HyprState {
+    HyprState {
+        available: false,
+        workspaces: [],
+        windows: [],
+        monitors: [],
+        active_window_address: "",
+        active_window_title: "",
+        active_window_class: "",
+        active_window_workspace_id: 0i64,
+        active_monitor: "",
+        focused_windows: [],
+        urgent_workspaces: [],
+        pending_urgent: [],
+        event_fd: -1,
+        event_pending: "",
+        cmd_path: "",
+        event_path: "",
+        last_ms: now_ms,
+        next_connect_ms: now_ms + DATA_HYPR_CONNECT_MS,
+        next_refresh_ms: now_ms,
+        refresh_failures: 0u64,
+        connect_failures: 0u64,
+        changed: false,
+    }
+}
+
+priv fn data_hypr_init_impl(now_ms: i64) -> HyprState needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let h = data_hypr_empty(now_ms)
+    if data_hypr_paths() is .Some(paths) {
+        h.cmd_path = paths.0
+        h.event_path = paths.1
+        h.event_fd = data_hypr_event_connect(h.event_path)
+        if h.event_fd >= 0 {
+            h.connect_failures = 0u64
+            h.next_connect_ms = now_ms + DATA_HYPR_CONNECT_MS
+        } else {
+            h.connect_failures = 1u64
+            h.next_connect_ms = now_ms + data_hypr_backoff_ms(DATA_HYPR_CONNECT_MS, h.connect_failures)
+        }
+        let deadline = data_hypr_deadline_ms(DATA_HYPR_IO_BUDGET_MS)
+        if data_hypr_refresh_impl(mut h, deadline) {
+            h.refresh_failures = 0u64
+            h.next_refresh_ms = now_ms + DATA_HYPR_FALLBACK_MS
+        } else {
+            h.refresh_failures = 1u64
+            h.next_refresh_ms = now_ms + data_hypr_backoff_ms(DATA_HYPR_FALLBACK_MS, h.refresh_failures)
+        }
+        h.last_ms = now_ms
+    }
+    h
+}
+
+priv fn data_hypr_tick_impl(mut h: HyprState, now_ms: i64) needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Poll, std.os.Libc, std.sys.Clock } {
+    h.changed = false
+    let before = data_hypr_sig(h)
+    if h.cmd_path.is_empty() && h.event_path.is_empty() {
+        if data_hypr_paths() is .Some(paths) {
+            h.cmd_path = paths.0
+            h.event_path = paths.1
+        }
+    }
+    if h.event_fd < 0 && !h.event_path.is_empty() && now_ms >= h.next_connect_ms {
+        let fd = data_hypr_event_connect(h.event_path)
+        if fd >= 0 {
+            h.event_fd = fd
+            h.connect_failures = 0u64
+            h.next_connect_ms = now_ms + DATA_HYPR_CONNECT_MS
+        } else {
+            if h.connect_failures < 1000u64 { h.connect_failures += 1u64 }
+            h.next_connect_ms = now_ms + data_hypr_backoff_ms(DATA_HYPR_CONNECT_MS, h.connect_failures)
+        }
+        h.event_pending = ""
+    }
+    let changed = false
+    if h.event_fd >= 0 {
+        if data_hypr_poll_events(mut h, now_ms) { changed = true }
+    }
+    let refresh_now = false
+    if h.cmd_path.is_empty() {
+        h.available = false
+    } else if (changed && h.refresh_failures == 0u64) || now_ms >= h.next_refresh_ms {
+        refresh_now = true
+    }
+    if refresh_now {
+        let deadline = data_hypr_deadline_ms(DATA_HYPR_IO_BUDGET_MS)
+        if data_hypr_refresh_impl(mut h, deadline) {
+            h.refresh_failures = 0u64
+            h.next_refresh_ms = now_ms + DATA_HYPR_FALLBACK_MS
+        } else {
+            if h.refresh_failures < 1000u64 { h.refresh_failures += 1u64 }
+            h.next_refresh_ms = now_ms + data_hypr_backoff_ms(DATA_HYPR_FALLBACK_MS, h.refresh_failures)
+        }
+        h.last_ms = now_ms
+    }
+    h.changed = data_hypr_sig(h) != before
+}
+
+pub fn data.hypr_init(now_ms: i64) -> HyprState needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    data_hypr_init_impl(now_ms)
+}
+
+pub fn data.hypr_tick(mut h: HyprState, now_ms: i64) needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Poll, std.os.Libc, std.sys.Clock } {
+    data_hypr_tick_impl(mut h, now_ms)
+}
+
+pub fn data.hypr_event_fd(h: HyprState) -> i32 {
+    h.event_fd
+}
+
+priv fn data_hypr_workspaces_impl(h: HyprState, monitor_name: str) -> Vec<HyprWorkspace> {
+    let out: Vec<HyprWorkspace> = []
+    for w in h.workspaces {
+        if w.id >= 0i64 && w.monitor == monitor_name {
+            out.push(HyprWorkspace {
+                id: w.id,
+                name: w.name.clone(),
+                monitor: w.monitor.clone(),
+                monitor_id: w.monitor_id,
+                active: w.active,
+                urgent: w.urgent,
+                focused: w.focused,
+                windows: w.windows,
+                last_window: w.last_window.clone(),
+            })
+        }
+    }
+    out.sort_by_key { w => w.id }
+    out
+}
+
+priv fn data_hypr_active_workspace_impl(h: HyprState, monitor_name: str) -> Option<HyprWorkspace> {
+    let ws_id = 0i64
+    let found_monitor = false
+    for m in h.monitors {
+        if m.name == monitor_name {
+            ws_id = m.active_workspace_id
+            found_monitor = true
+            break
+        }
+    }
+    if !found_monitor { return .None }
+    for w in h.workspaces {
+        if w.id == ws_id {
+            return .Some(HyprWorkspace {
+                id: w.id,
+                name: w.name.clone(),
+                monitor: w.monitor.clone(),
+                monitor_id: w.monitor_id,
+                active: w.active,
+                urgent: w.urgent,
+                focused: w.focused,
+                windows: w.windows,
+                last_window: w.last_window.clone(),
+            })
+        }
+    }
+    .None
+}
+
+priv fn data_hypr_monitor_impl(h: HyprState, monitor_name: str) -> Option<HyprMonitor> {
+    for m in h.monitors {
+        if m.name == monitor_name {
+            return .Some(HyprMonitor {
+                id: m.id,
+                name: m.name.clone(),
+                description: m.description.clone(),
+                width: m.width,
+                height: m.height,
+                x: m.x,
+                y: m.y,
+                scale: m.scale,
+                focused: m.focused,
+                active_workspace_id: m.active_workspace_id,
+                active_workspace_name: m.active_workspace_name.clone(),
+                special_workspace_name: m.special_workspace_name.clone(),
+            })
+        }
+    }
+    .None
+}
+
+priv fn data_hypr_title_impl(h: HyprState, monitor_name: str) -> str {
+    let ws: Option<HyprWorkspace> = .None
+    for w in h.workspaces {
+        if w.monitor == monitor_name && w.id >= 0i64 {
+            // Prefer the monitor's active workspace.
+            for m in h.monitors {
+                if m.name == monitor_name && m.active_workspace_id == w.id {
+                    ws = .Some(HyprWorkspace {
+                        id: w.id,
+                        name: w.name.clone(),
+                        monitor: w.monitor.clone(),
+                        monitor_id: w.monitor_id,
+                        active: w.active,
+                        urgent: w.urgent,
+                        focused: w.focused,
+                        windows: w.windows,
+                        last_window: w.last_window.clone(),
+                    })
+                    break
+                }
+            }
+        }
+    }
+    let .Some(workspace) = ws else { return "" }
+    if h.active_window_workspace_id == workspace.id && !h.active_window_title.is_empty() {
+        return h.active_window_title.clone()
+    }
+    let remembered = workspace.last_window.clone()
+    for fw in h.focused_windows {
+        if fw.workspace_id == workspace.id {
+            remembered = fw.address.clone()
+            break
+        }
+    }
+    if !remembered.is_empty() {
+        for w in h.windows {
+            if data_same_address(w.address, remembered) {
+                return w.title.clone()
+            }
+        }
+    }
+    for w in h.windows {
+        if w.workspace_id == workspace.id {
+            return w.title.clone()
+        }
+    }
+    ""
+}
+
+pub fn data.hypr_workspaces_for_monitor(h: HyprState, monitor_name: str) -> Vec<HyprWorkspace> {
+    data_hypr_workspaces_impl(h, monitor_name)
+}
+
+pub fn data.hypr_active_workspace(h: HyprState, monitor_name: str) -> Option<HyprWorkspace> {
+    data_hypr_active_workspace_impl(h, monitor_name)
+}
+
+pub fn data.hypr_monitor(h: HyprState, monitor_name: str) -> Option<HyprMonitor> {
+    data_hypr_monitor_impl(h, monitor_name)
+}
+
+pub fn data.hypr_title_for_monitor(h: HyprState, monitor_name: str) -> str {
+    data_hypr_title_impl(h, monitor_name)
+}
+
+priv fn data_hypr_legacy_dispatch_command(workspace_id: i64) -> str {
+    let cmd = "dispatch workspace "
+    std.text.push_i64(mut cmd, workspace_id)
+    cmd
+}
+
+priv fn data_hypr_lua_dispatch_command(workspace_id: i64) -> str {
+    let cmd = "dispatch hl.dsp.focus({ workspace = "
+    std.text.push_i64(mut cmd, workspace_id)
+    cmd.push(" })")
+    cmd
+}
+
+priv fn data_hypr_dispatch_unsupported(reply: str) -> bool {
+    let text = std.text.ascii_lower_str(reply)
+    text.contains("invalid dispatcher") || text.contains("unknown dispatcher") || text.contains("unsupported") || text.contains("unknown request") || text.contains("dispatcher not found") || text.contains("no such dispatcher")
+}
+
+priv fn data_hypr_dispatch_ok(reply: str) -> bool {
+    std.text.ascii_lower_str(reply.trim()) == "ok"
+}
+
+priv fn data_hypr_dispatch_workspace(path: str, workspace_id: i64, deadline_ns: u64) -> bool needs { std.os.Libc, std.sys.Clock } {
+    let lua_cmd = data_hypr_lua_dispatch_command(workspace_id)
+    let .Some(reply) = data_hypr_request(path, lua_cmd, deadline_ns) else { return false }
+    if data_hypr_dispatch_ok(reply) { return true }
+    if !data_hypr_dispatch_unsupported(reply) { return false }
+    let legacy_cmd = data_hypr_legacy_dispatch_command(workspace_id)
+    let .Some(legacy_reply) = data_hypr_request(path, legacy_cmd, deadline_ns) else { return false }
+    data_hypr_dispatch_ok(legacy_reply)
+}
+
+priv fn data_hypr_activate_impl(mut h: HyprState, workspace_id: i64) needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.os.Libc, std.sys.Clock } {
+    if h.cmd_path.is_empty() {
+        if data_hypr_paths() is .Some(paths) {
+            h.cmd_path = paths.0
+            h.event_path = paths.1
+        }
+    }
+    if h.cmd_path.is_empty() { return }
+    let deadline = data_hypr_deadline_ms(DATA_HYPR_IO_BUDGET_MS)
+    let cmd_path = h.cmd_path.clone()
+    let _ = data_hypr_dispatch_workspace(cmd_path, workspace_id, deadline)
+    // Urgency is cleared only when a refresh observes the workspace as focused.
+    if data_hypr_refresh_impl(mut h, deadline) {
+        h.refresh_failures = 0u64
+    }
+}
+
+pub fn data.hypr_activate_workspace(mut h: HyprState, workspace_id: i64) needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.os.Libc, std.sys.Clock } {
+    data_hypr_activate_impl(mut h, workspace_id)
+}
+
+// ---------- MPRIS helpers ----------
+
+@derive(Copy, std.Json)
+priv struct DataBoolVar {
+    data: Option<bool> = .None,
+}
+
+@derive(std.Json)
+priv struct DataStrVar {
+    data: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct DataMprisCapsRaw {
+    CanControl: Option<DataBoolVar> = .None,
+    CanPlay: Option<DataBoolVar> = .None,
+    CanPause: Option<DataBoolVar> = .None,
+    CanGoNext: Option<DataBoolVar> = .None,
+    CanGoPrevious: Option<DataBoolVar> = .None,
+    CanSeek: Option<DataBoolVar> = .None,
+}
+
+@derive(std.Json)
+priv struct DataGetAllCaps {
+    data: Vec<DataMprisCapsRaw> = [],
+}
+
+@derive(std.Json)
+priv struct DataMprisIdentityRaw {
+    Identity: Option<DataStrVar> = .None,
+}
+
+@derive(std.Json)
+priv struct DataGetAllIdentity {
+    data: Vec<DataMprisIdentityRaw> = [],
+}
+
+priv fn data_media_empty() -> MediaState {
+    MediaState {
+        available: false,
+        players: [],
+        active_player: "",
+        last_ms: 0i64,
+        next_ms: 0i64,
+    }
+}
+
+priv fn data_clone_media(p: MediaInfo) -> MediaInfo {
+    MediaInfo {
+        player_name: p.player_name.clone(),
+        identity: p.identity.clone(),
+        track_title: p.track_title.clone(),
+        track_artist: p.track_artist.clone(),
+        is_playing: p.is_playing,
+        can_seek: p.can_seek,
+        can_go_previous: p.can_go_previous,
+        can_go_next: p.can_go_next,
+        can_toggle_playing: p.can_toggle_playing,
+        position_ms: p.position_ms,
+        length_ms: p.length_ms,
+    }
+}
+
+priv fn data_busctl_name(player_name: str) -> str {
+    let bus = "org.mpris.MediaPlayer2."
+    bus.push(player_name)
+    bus
+}
+
+priv fn data_parse_media_metadata(text: str) -> Option<(str, str, str, u64, u64)> {
+    let lines = text.lines()
+    if lines.len() == 0 { return .None }
+    let parts = lines[0].split("\t")
+    if parts.len() < 5 { return .None }
+    let status = parts[0].trim().clone()
+    let title = parts[1].clone()
+    let artist = parts[2].clone()
+    let len_us = data_parse_u64(parts[3].trim()) ?? 0u64
+    let pos_us = data_parse_u64(parts[4].trim()) ?? 0u64
+    .Some((status, title, artist, len_us / 1000u64, pos_us / 1000u64))
+}
+
+priv fn data_media_read_metadata(player_name: str) -> Option<(str, str, str, u64, u64)> needs { std.sys.Process } {
+    let fmt = "{{status}}\t{{xesam:title}}\t{{xesam:artist}}\t{{mpris:length}}\t{{position}}"
+    let args = ["playerctl", "-p", player_name.clone(), "metadata", "--format", fmt].to_vec()
+    let .Some(text) = data_run_capture(args, 500u64) else { return .None }
+    data_parse_media_metadata(text)
+}
+
+priv fn data_media_read_caps(player_name: str) -> Option<DataMprisCapsRaw> needs { std.sys.Process } {
+    let bus = data_busctl_name(player_name)
+    let args = [
+        "busctl", "--user", "--json=short", "call", bus,
+        "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties",
+        "GetAll", "s", "org.mpris.MediaPlayer2.Player",
+    ].to_vec()
+    let .Some(text) = data_run_capture(args, 500u64) else { return .None }
+    let decoded = std.json.decode<DataGetAllCaps>(text) catch { std.json.Bad { .. } => return .None }
+    if decoded.data.len() == 0 { return .None }
+    for cap in decoded.data {
+        return .Some(cap)
+    }
+    .None
+}
+
+priv fn data_media_read_identity(player_name: str) -> Option<str> needs { std.sys.Process } {
+    let bus = data_busctl_name(player_name)
+    let args = [
+        "busctl", "--user", "--json=short", "call", bus,
+        "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties",
+        "GetAll", "s", "org.mpris.MediaPlayer2",
+    ].to_vec()
+    let .Some(text) = data_run_capture(args, 500u64) else { return .None }
+    let decoded = std.json.decode<DataGetAllIdentity>(text) catch { std.json.Bad { .. } => return .None }
+    for item in decoded.data {
+        if item.Identity is .Some(idvar) {
+            if idvar.data is .Some(s) { return .Some(s.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn data_media_refresh_impl(mut m: MediaState, now_ms: i64) needs { std.sys.Process } {
+    let list_args = ["playerctl", "-l"].to_vec()
+    let names: Vec<str> = if data_run_capture(list_args, 500u64) is .Some(text) {
+        let out: Vec<str> = []
+        for line in text.lines() {
+            let name = line.trim()
+            if !name.is_empty() { out.push(name.clone()) }
+        }
+        out
+    } else {
+        []
+    }
+    let players: Vec<MediaInfo> = []
+    for name_item in names {
+        let name = name_item.clone()
+        let has_meta = data_media_read_metadata(name.clone())
+        let is_playing = false
+        let title = ""
+        let artist = ""
+        let length_ms = 0u64
+        let position_ms = 0u64
+        if has_meta is .Some(meta) {
+            let status = meta.0
+            is_playing = status == "Playing"
+            title = meta.1
+            artist = meta.2
+            length_ms = meta.3
+            position_ms = meta.4
+        } else {
+            let status_args = ["playerctl", "-p", name.clone(), "status"].to_vec()
+            if data_run_capture(status_args, 500u64) is .Some(st) {
+                is_playing = st.trim() == "Playing"
+            }
+        }
+        let can_control = true
+        let can_play = true
+        let can_pause = true
+        let can_go_next = true
+        let can_go_prev = true
+        let can_seek = length_ms > 0u64
+        let caps_opt = data_media_read_caps(name.clone())
+        if caps_opt is .Some(caps) {
+            if caps.CanControl is .Some(v) { if v.data is .Some(b) { can_control = b } }
+            if caps.CanPlay is .Some(v) { if v.data is .Some(b) { can_play = b } }
+            if caps.CanPause is .Some(v) { if v.data is .Some(b) { can_pause = b } }
+            if caps.CanGoNext is .Some(v) { if v.data is .Some(b) { can_go_next = b } }
+            if caps.CanGoPrevious is .Some(v) { if v.data is .Some(b) { can_go_prev = b } }
+            if caps.CanSeek is .Some(v) { if v.data is .Some(b) { can_seek = b && length_ms > 0u64 } }
+        }
+        let can_toggle = can_control && (can_play || can_pause)
+        let identity_opt = data_media_read_identity(name.clone())
+        let identity = if identity_opt is .Some(id) { id } else { name.clone() }
+        players.push(MediaInfo {
+            player_name: name,
+            identity,
+            track_title: title,
+            track_artist: artist,
+            is_playing,
+            can_seek,
+            can_go_previous: can_control && can_go_prev,
+            can_go_next: can_control && can_go_next,
+            can_toggle_playing: can_toggle,
+            position_ms,
+            length_ms,
+        })
+    }
+    let active = ""
+    for p in players {
+        if p.is_playing {
+            active = p.player_name.clone()
+            break
+        }
+    }
+    if active.is_empty() && players.len() > 0 {
+        active = players[0].player_name.clone()
+    }
+    m.players = players
+    m.active_player = active
+    m.available = m.players.len() > 0
+    m.last_ms = now_ms
+}
+
+priv fn data_media_tick_impl(mut m: MediaState, now_ms: i64) needs { std.sys.Process } {
+    if now_ms >= m.next_ms {
+        data_media_refresh_impl(mut m, now_ms)
+        m.next_ms = now_ms + DATA_MEDIA_MS
+        return
+    }
+    let dt = if m.last_ms > 0i64 && now_ms > m.last_ms { now_ms - m.last_ms } else { 0i64 }
+    if dt > 0i64 && m.available {
+        for i in 0..m.players.len() {
+            if m.players[i].is_playing {
+                let next_pos = m.players[i].position_ms + dt.to_u64()
+                if m.players[i].length_ms > 0u64 && next_pos > m.players[i].length_ms {
+                    m.players[i].position_ms = m.players[i].length_ms
+                } else {
+                    m.players[i].position_ms = next_pos
+                }
+            }
+        }
+        m.last_ms = now_ms
+    } else {
+        m.last_ms = now_ms
+    }
+}
+
+priv fn data_media_find_index(m: MediaState, name: str) -> Option<u64> {
+    for i in 0..m.players.len() {
+        if m.players[i].player_name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn data_media_active(m: MediaState) -> str {
+    if !m.active_player.is_empty() { return m.active_player.clone() }
+    if m.players.len() > 0 { return m.players[0].player_name.clone() }
+    ""
+}
+
+priv fn data_seconds_text(ms: u64) -> str {
+    let secs = ms / 1000u64
+    let frac = ms % 1000u64
+    let out = ""
+    std.text.push_u64(mut out, secs)
+    out.push(".")
+    if frac < 100u64 { out.push("0") }
+    if frac < 10u64 { out.push("0") }
+    std.text.push_u64(mut out, frac)
+    out
+}
+
+priv fn data_media_toggle_impl(mut m: MediaState) needs { std.sys.Process } {
+    let name = data_media_active(m)
+    if name.is_empty() { return }
+    let args = ["playerctl", "-p", name.clone(), "play-pause"].to_vec()
+    if data_run_ok(args, 1000u64) {
+        if data_media_find_index(m, name.clone()) is .Some(idx) {
+            m.players[idx].is_playing = !m.players[idx].is_playing
+        }
+        m.next_ms = 0i64
+    }
+}
+
+priv fn data_media_step_impl(mut m: MediaState, forward: bool) needs { std.sys.Process } {
+    let name = data_media_active(m)
+    if name.is_empty() { return }
+    let action = if forward { "next" } else { "previous" }
+    let args = ["playerctl", "-p", name, action].to_vec()
+    if data_run_ok(args, 1000u64) {
+        m.next_ms = 0i64
+    }
+}
+
+priv fn data_media_seek_impl(mut m: MediaState, position_ms: u64) needs { std.sys.Process } {
+    let name = data_media_active(m)
+    if name.is_empty() { return }
+    let pos_text = data_seconds_text(position_ms)
+    let args = ["playerctl", "-p", name.clone(), "position", pos_text].to_vec()
+    if data_run_ok(args, 1000u64) {
+        if data_media_find_index(m, name.clone()) is .Some(idx) {
+            let len = m.players[idx].length_ms
+            m.players[idx].position_ms = if len > 0u64 && position_ms > len { len } else { position_ms }
+        }
+        m.next_ms = 0i64
+    }
+}
+
+priv fn data_media_init_impl(now_ms: i64) -> MediaState needs { std.sys.Process } {
+    let m = data_media_empty()
+    data_media_refresh_impl(mut m, now_ms)
+    m.next_ms = now_ms + DATA_MEDIA_MS
+    m
+}
+
+pub fn data.media_init(now_ms: i64) -> MediaState needs { std.sys.Process } {
+    data_media_init_impl(now_ms)
+}
+
+pub fn data.media_tick(mut m: MediaState, now_ms: i64) needs { std.sys.Process } {
+    data_media_tick_impl(mut m, now_ms)
+}
+
+pub fn data.media_current(m: MediaState) -> Option<MediaInfo> {
+    let name = data_media_active(m)
+    if name.is_empty() { return .None }
+    for p in m.players {
+        if p.player_name == name { return .Some(data_clone_media(p)) }
+    }
+    .None
+}
+
+pub fn data.media_toggle_playing(mut m: MediaState) needs { std.sys.Process } {
+    data_media_toggle_impl(mut m)
+}
+
+pub fn data.media_previous(mut m: MediaState) needs { std.sys.Process } {
+    data_media_step_impl(mut m, false)
+}
+
+pub fn data.media_next(mut m: MediaState) needs { std.sys.Process } {
+    data_media_step_impl(mut m, true)
+}
+
+pub fn data.media_seek(mut m: MediaState, position_ms: u64) needs { std.sys.Process } {
+    data_media_seek_impl(mut m, position_ms)
+}

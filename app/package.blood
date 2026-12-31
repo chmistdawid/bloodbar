@@ -1,0 +1,18 @@
+Package {
+    name: "bloodbar"
+    src: "src"
+    entry: "bloodbar.main"
+    caps: [.Env, .Fs, .Process, .Stdio, .Clock, .Random, .Net]
+    deps: [Dep { name: "wayland", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: [
+            "cairo_*", "pango_*", "g_object_unref", "xkb_*",
+            "dbus_*", "gdk_pixbuf_*",
+            "poll", "clock_gettime", "nanosleep", "strndup", "strdup", "strlen",
+            "memcpy", "getpid", "free"
+        ]
+        common: Link {
+            libs: ["cairo", "pangocairo-1.0", "pango-1.0", "gobject-2.0", "glib-2.0", "xkbcommon", "dbus-1", "gdk_pixbuf-2.0", "m"]
+        }
+    }
+}

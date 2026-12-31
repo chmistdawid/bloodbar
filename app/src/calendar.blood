@@ -1,0 +1,322 @@
+/// Clock text, calendar popup state, drawing and input.
+namespace bloodbar
+
+pub const CAL_W: f64 = 304.0
+pub const CAL_H: f64 = 309.0
+priv const CELL_W: f64 = 40.0
+priv const CELL_H: f64 = 30.0
+priv const HEADER_H: f64 = 26.0
+priv const WEEKDAY_H: f64 = 26.0
+
+pub struct CalendarState {
+    pub open: bool
+    pub view_year: i32
+    pub view_month: u8
+    pub hover_index: i64
+    pub copied_date: str
+    pub feedback_until: i64
+    pub today_year: i32
+    pub today_month: u8
+    pub today_day: u8
+    pub today_weekday: u8
+    pub hour: u8
+    pub minute: u8
+    pub clock_full: str
+    pub clock_short: str
+}
+
+pub fn calendar.new() -> CalendarState {
+    CalendarState {
+        open: false,
+        view_year: 1970,
+        view_month: 1,
+        hover_index: -1,
+        copied_date: "",
+        feedback_until: 0,
+        today_year: 1970,
+        today_month: 1,
+        today_day: 1,
+        today_weekday: 3,
+        hour: 0,
+        minute: 0,
+        clock_full: "",
+        clock_short: "",
+    }
+}
+
+fn is_leap(y: i32) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+fn days_in_month(y: i32, m: u8) -> u8 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if is_leap(y) { 29 } else { 28 },
+        _ => 30,
+    }
+}
+
+// Days since 1970-01-01 (Howard Hinnant's civil calendar algorithm).
+fn days_from_civil(y: i32, m: u8, d: u8) -> i64 {
+    let yy = if m <= 2 { (y - 1).to_i64() } else { y.to_i64() }
+    let era = if yy >= 0 { yy } else { yy - 399 } / 400
+    let yoe = yy - era * 400
+    let mp = if m > 2 { (m.to_i64() - 3) } else { (m.to_i64() + 9) }
+    let doy = (153 * mp + 2) / 5 + d.to_i64() - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+@derive(Copy)
+priv struct Civil {
+    y: i32
+    m: u8
+    d: u8
+}
+
+fn civil_from_days(z: i64) -> Civil {
+    let zz = z + 719468
+    let era = if zz >= 0 { zz } else { zz - 146096 } / 146097
+    let doe = zz - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    Civil { y: (y + if m <= 2 { 1 } else { 0 }).to_i32(), m: m.to_u8(), d: d.to_u8() }
+}
+
+// Monday = 0 .. Sunday = 6. 1970-01-01 was a Thursday (3).
+fn weekday_index(days: i64) -> u8 {
+    let w = (days + 3) % 7
+    if w < 0 { (w + 7).to_u8() } else { w.to_u8() }
+}
+
+pub fn calendar.day_of(y: i32, m: u8, d: u8) -> i64 {
+    days_from_civil(y, m, d)
+}
+
+pub fn calendar.iso_week(y: i32, m: u8, d: u8) -> i64 {
+    let days = calendar.day_of(y, m, d)
+    let wd = weekday_index(days).to_i64()
+    let thursday = days + (3 - wd)
+    let c = civil_from_days(thursday)
+    let jan1 = calendar.day_of(c.y, 1, 1)
+    (thursday - jan1) / 7 + 1
+}
+
+pub fn calendar.update(mut c: CalendarState, now_ms: i64) needs { std.sys.Clock } {
+    let ts = std.time.Timestamp { ns: now_ms * 1_000_000 }
+    let dt = try { std.time.local(ts)? } catch { std.sys.IoError { .. } => std.time.utc(ts) }
+    let y = dt.date.year
+    let m: u8 = dt.date.month
+    let d: u8 = dt.date.day
+    let h: u8 = dt.time.hour
+    let mi: u8 = dt.time.minute
+    c.today_year = y
+    c.today_month = m
+    c.today_day = d
+    c.today_weekday = weekday_index(days_from_civil(y, m, d))
+    c.hour = h
+    c.minute = mi
+    let mm = if mi < 10 { "0$mi" } else { "$mi" }
+    let hh = if h < 10 { "0$h" } else { "$h" }
+    c.clock_short = "$hh:$mm"
+    let wd_names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    let mon_names = ["", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let wd = wd_names[c.today_weekday.to_u64()]
+    let mon = mon_names[m.to_u64()]
+    c.clock_full = "$wd $d $mon · $hh:$mm"
+    if c.feedback_until > 0 && now_ms >= c.feedback_until {
+        c.copied_date = ""
+        c.feedback_until = 0
+    }
+}
+
+pub fn calendar.open_today(mut c: CalendarState) {
+    c.open = true
+    c.view_year = c.today_year
+    c.view_month = c.today_month
+    c.hover_index = -1
+    c.copied_date = ""
+    c.feedback_until = 0
+}
+
+pub fn calendar.close(mut c: CalendarState) {
+    c.open = false
+    c.hover_index = -1
+}
+
+pub fn calendar.move_month(mut c: CalendarState, delta: i64) {
+    let total = c.view_year.to_i64() * 12 + (c.view_month.to_i64() - 1) + delta
+    let y = total / 12
+    let m = total % 12
+    let mm = if m < 0 { m + 12 } else { m }
+    let yy = if m < 0 { y - 1 } else { y }
+    c.view_year = yy.to_i32()
+    c.view_month = (mm + 1).to_u8()
+}
+
+pub fn calendar.offset(c: CalendarState) -> u8 {
+    weekday_index(days_from_civil(c.view_year, c.view_month, 1))
+}
+
+pub fn calendar.year_days(c: CalendarState, index: u64) -> i64 {
+    calendar.day_of(c.view_year, c.view_month, 1) + index.to_i64() - calendar.offset(c).to_i64()
+}
+
+priv fn cell_at(c: CalendarState, index: u64) -> Civil {
+    civil_from_days(calendar.year_days(c, index))
+}
+
+priv fn day_matches(d: Civil, y: i32, m: u8, day: u8) -> bool {
+    d.y == y && d.m == m && d.d == day
+}
+
+pub fn calendar.cell_date_text(c: CalendarState, index: u64) -> str {
+    let d = cell_at(c, index)
+    let mm = if d.m < 10 { "0${d.m}" } else { "${d.m}" }
+    let dd = if d.d < 10 { "0${d.d}" } else { "${d.d}" }
+    "${d.y}-$mm-$dd"
+}
+
+pub fn calendar.draw(p: Painter, c: CalendarState, theme: Theme, now_ms: i64) needs { UiC } {
+    ui.rect(p, 0.0, 0.0, CAL_W, CAL_H, theme.popup)
+    ui.border(p, 0.0, 0.0, CAL_W, CAL_H, theme.border, 1.0)
+    let ox = 12.0
+    let hdr_y = 12.0
+    // Header buttons.
+    let hover_prev = false
+    let _ = hover_prev
+    button(p, theme, ox, hdr_y, CELL_W, HEADER_H, "‹", false, false)
+    let month_names = ["", "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+    let mon = month_names[c.view_month.to_u64()]
+    let title = "$mon ${c.view_year}"
+    button(p, theme, ox + CELL_W, hdr_y, CELL_W * 5.0, HEADER_H, title, true, false)
+    button(p, theme, ox + CELL_W * 6.0, hdr_y, CELL_W, HEADER_H, "›", false, false)
+
+    // Weekday header.
+    let wd_y = hdr_y + HEADER_H + 8.0
+    let wd_names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    for col in 0..7u64 {
+        let label = wd_names[col]
+        let tw = ui.text_width(p, theme, label, 12.0, false, false)
+        ui.text(p, theme, ox + col.to_f64() * CELL_W + (CELL_W - tw) / 2.0, wd_y + 5.0, label, 12.0, theme.secondary, false, false)
+    }
+
+    // Grid.
+    let grid_y = wd_y + WEEKDAY_H + 8.0
+    for idx in 0..42u64 {
+        let col = idx % 7
+        let row = idx / 7
+        let cx = ox + col.to_f64() * CELL_W
+        let cy = grid_y + row.to_f64() * CELL_H
+        let d = cell_at(c, idx)
+        let in_month = d.m == c.view_month
+        let is_today = day_matches(d, c.today_year, c.today_month, c.today_day)
+        let hovered = c.hover_index >= 0 && c.hover_index.to_u64() == idx
+        if is_today {
+            ui.rect(p, cx + 5.0, cy + 2.0, 30.0, 26.0, theme.bright)
+        } else if hovered {
+            ui.rect(p, cx + 5.0, cy + 2.0, 30.0, 26.0, theme.hover)
+        }
+        let txt = "${d.d}"
+        let color = if is_today { theme.popup } else if hovered { theme.bright } else if in_month { theme.text } else { theme.dim }
+        let tw = ui.text_width(p, theme, txt, 14.0, false, is_today)
+        ui.text(p, theme, cx + 20.0 - tw / 2.0, cy + 7.0, txt, 14.0, color, false, is_today)
+    }
+
+    // Separator and footer.
+    let sep_y = grid_y + 180.0 + 8.0
+    ui.rect(p, ox, sep_y, CAL_W - 24.0, 1.0, theme.border)
+    let foot_y = sep_y + 9.0
+    let preview: Civil = if c.hover_index >= 0 { cell_at(c, c.hover_index.to_u64()) } else { Civil { y: c.today_year, m: c.today_month, d: c.today_day } }
+    let pmm = if preview.m < 10 { "0${preview.m}" } else { "${preview.m}" }
+    let pdd = if preview.d < 10 { "0${preview.d}" } else { "${preview.d}" }
+    let left = if !c.copied_date.is_empty() && now_ms < c.feedback_until {
+        "Copied ${c.copied_date}"
+    } else if c.hover_index >= 0 {
+        "Copy ${preview.y}-$pmm-$pdd"
+    } else {
+        let mons = ["", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+        let mn = mons[c.today_month.to_u64()]
+        "Today · ${c.today_day} $mn ${c.today_year}"
+    }
+    ui.text(p, theme, ox + 8.0, foot_y, left, 13.0, theme.text, false, false)
+    let week = "Week ${calendar.iso_week(preview.y, preview.m, preview.d)}"
+    let ww = ui.text_width(p, theme, week, 13.0, false, false)
+    let _ = ui.text(p, theme, CAL_W - 12.0 - 8.0 - ww, foot_y, week, 13.0, theme.secondary, false, false)
+}
+
+priv fn button(p: Painter, theme: Theme, x: f64, y: f64, w: f64, h: f64, text: str, bold: bool, selected: bool) needs { UiC } {
+    let _ = selected
+    let tw = ui.text_width(p, theme, text, theme.font_size, false, bold)
+    let color = if bold { theme.bright } else { theme.text }
+    let _ = ui.text(p, theme, x + (w - tw) / 2.0, y + (h - 16.0) / 2.0, text, theme.font_size, color, false, bold)
+}
+
+pub fn calendar.size() -> Size {
+    Size { w: CAL_W, h: CAL_H }
+}
+
+/// Handles a popup-local event. Returns true if the popup should close.
+pub fn calendar.event(mut c: CalendarState, ev: Event, theme: Theme, now_ms: i64, mut acts: Actions) -> bool needs { UiC } {
+    let _ = theme
+    let ox = 12.0
+    let hdr_y = 12.0
+    let wd_y = hdr_y + HEADER_H + 8.0
+    let grid_y = wd_y + WEEKDAY_H + 8.0
+    match ev.kind {
+        .Press => {
+            if ev.button == 1 {
+                if ev.y >= hdr_y && ev.y <= hdr_y + HEADER_H {
+                    if ev.x >= ox && ev.x < ox + CELL_W { calendar.move_month(mut c, -1) }
+                    else if ev.x >= ox + CELL_W && ev.x < ox + CELL_W * 6.0 { calendar.open_today(mut c) }
+                    else if ev.x >= ox + CELL_W * 6.0 && ev.x <= CAL_W { calendar.move_month(mut c, 1) }
+                    return false
+                }
+                if ev.x >= ox && ev.x < ox + CELL_W * 7.0 && ev.y >= grid_y && ev.y < grid_y + 180.0 {
+                    let col = ((ev.x - ox) / CELL_W).to_u64()
+                    let row = ((ev.y - grid_y) / CELL_H).to_u64()
+                    if col < 7 && row < 6 {
+                        let idx = row * 7 + col
+                        let ds = calendar.cell_date_text(c, idx)
+                        c.copied_date = ds.clone()
+                        c.feedback_until = now_ms + 1300
+                        actions.copy(mut acts, ds)
+                    }
+                }
+            }
+            false
+        },
+        .Move => {
+            if ev.x >= ox && ev.x < ox + CELL_W * 7.0 && ev.y >= grid_y && ev.y < grid_y + 180.0 {
+                let col = ((ev.x - ox) / CELL_W).to_u64()
+                let row = ((ev.y - grid_y) / CELL_H).to_u64()
+                if col < 7 && row < 6 { c.hover_index = (row * 7 + col).to_i64() } else { c.hover_index = -1 }
+            } else { c.hover_index = -1 }
+            false
+        },
+        .Leave => { c.hover_index = -1; false },
+        .Scroll => {
+            if ev.x >= ox && ev.x < ox + CELL_W * 7.0 && ev.y >= grid_y && ev.y < grid_y + 180.0 {
+                let steps = ev.delta.to_i64()
+                if steps != 0 { calendar.move_month(mut c, -steps) }
+            }
+            false
+        },
+        .Key => {
+            match ev.key {
+                0xff1b => true,
+                0xff51 => { calendar.move_month(mut c, -1); false },
+                0xff53 => { calendar.move_month(mut c, 1); false },
+                0xff50 => { calendar.open_today(mut c); false },
+                _ => false,
+            }
+        },
+        .Text => false,
+        .Release => false,
+    }
+}

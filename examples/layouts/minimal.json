@@ -1,0 +1,7 @@
+{
+  "layout": {
+    "left": ["workspaces", "title"],
+    "center": ["clock"],
+    "right": ["audio", "network", "widgets", "tray"]
+  }
+}

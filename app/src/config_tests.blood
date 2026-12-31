@@ -1,0 +1,426 @@
+/// Pure JSON config and IPC parsing tests.
+namespace bloodbar
+
+test "config json overrides partial theme and socket" {
+    let text = r##"{"height": 40, "margin": 12, "colors": {"background": "#102030dd", "bright": [255, 238, 221, 0.9], "text": "#fff"}, "ipcSocket": "/tmp/x.sock", "reloadMs": 200}"##
+    let parsed = config.parse(text, theme.default(), 500, "/tmp/default.sock") catch { _ => { assert false; return } }
+    assert parsed.theme.height == 40.0
+    assert parsed.theme.margin == 12.0
+    assert parsed.theme.font_size == 14.0
+    assert parsed.socket_path == "/tmp/x.sock"
+    assert parsed.reload_ms == 200
+    assert std.f64.abs(parsed.theme.background.a - 221.0 / 255.0) < 0.001
+    assert std.f64.abs(parsed.theme.bright.a - 0.9) < 0.001
+    assert std.f64.abs(parsed.theme.text.a - 1.0) < 0.001
+    assert std.f64.abs(parsed.theme.text.r - 1.0) < 0.001
+}
+
+test "config invalid json reports failure" {
+    let failed = try { let _ = config.parse("{bad", theme.default(), 500, "")?; false } catch {
+        std.json.Bad { .. } => true,
+        std.Malformed { .. } => true,
+    }
+    assert failed
+}
+
+test "config aliases and clamp" {
+    let text = r##"{"font_size": 16, "height": 30, "margin": 4, "reloadMs": 10}"##
+    let parsed = config.parse(text, theme.default(), 500, "") catch { _ => { assert false; return } }
+    assert parsed.theme.font_size == 16.0
+    assert parsed.theme.height == 30.0
+    assert parsed.theme.margin == 4.0
+    assert parsed.reload_ms == 50
+    assert parsed.socket_path == ""
+}
+
+test "config path resolves cli, env and xdg defaults" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("BLOODBAR_CONFIG", "/env.json")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/xdg")
+        std.sys.Env.Test.set("HOME", "/home/u")
+        assert config.resolve_path("/cli.json") == "/cli.json"
+        assert config.resolve_path("") == "/env.json"
+        std.sys.Env.Test.unset("BLOODBAR_CONFIG")
+        assert config.resolve_path("") == "/xdg/bloodbar/config.json"
+        std.sys.Env.Test.unset("XDG_CONFIG_HOME")
+        assert config.resolve_path("") == "/home/u/.config/bloodbar/config.json"
+    }
+}
+
+test "config socket resolves cli, env, json and default" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/7")
+        std.sys.Env.Test.unset("BLOODBAR_IPC")
+        assert config.resolve_socket("/cli.sock", "/json.sock") == "/cli.sock"
+        assert config.resolve_socket("", "/json.sock") == "/json.sock"
+        assert config.resolve_socket("", "") == "/run/user/7/bloodbar.sock"
+        std.sys.Env.Test.set("BLOODBAR_IPC", "/env.sock")
+        assert config.resolve_socket("/cli.sock", "/json.sock") == "/cli.sock"
+        assert config.resolve_socket("", "/json.sock") == "/env.sock"
+        assert config.resolve_socket("", "") == "/env.sock"
+    }
+}
+
+test "config init loads json socket and live reload updates it" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null } {
+        std.sys.Env.Test.set("BLOODBAR_CONFIG", "/bloodbar.json")
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/7")
+        std.sys.Env.Test.unset("BLOODBAR_IPC")
+        std.sys.write_text("/bloodbar.json", r##"{"reloadMs": 50, "ipcSocket": "/json/a.sock"}"##) catch { _ => { assert false; return } }
+        let cfg = config.init(config.resolve_path(""), "")
+        assert cfg.socket_path == "/json/a.sock"
+        std.sys.write_text("/bloodbar.json", r##"{"reloadMs": 50, "ipcSocket": "/json/longer-b.sock"}"##) catch { _ => { assert false; return } }
+        assert config.tick(mut cfg, 1000)
+        assert cfg.socket_path == "/json/longer-b.sock"
+        std.sys.write_text("/bloodbar.json", r##"{"reloadMs": 50}"##) catch { _ => { assert false; return } }
+        assert config.tick(mut cfg, 2000)
+        assert cfg.socket_path == "/run/user/7/bloodbar.sock"
+    }
+}
+
+test "config init pins cli and env socket across live reload" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null } {
+        std.sys.Env.Test.set("BLOODBAR_CONFIG", "/bloodbar.json")
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/7")
+        std.sys.write_text("/bloodbar.json", r##"{"reloadMs": 50, "ipcSocket": "/json/a.sock"}"##) catch { _ => { assert false; return } }
+        std.sys.Env.Test.set("BLOODBAR_IPC", "/env/x.sock")
+        let env_cfg = config.init(config.resolve_path(""), "")
+        assert env_cfg.socket_path == "/env/x.sock"
+        let cli_cfg = config.init(config.resolve_path(""), "/cli/x.sock")
+        assert cli_cfg.socket_path == "/cli/x.sock"
+        std.sys.write_text("/bloodbar.json", r##"{"reloadMs": 50, "ipcSocket": "/json/longer.sock"}"##) catch { _ => { assert false; return } }
+        assert config.tick(mut env_cfg, 1000)
+        assert env_cfg.socket_path == "/env/x.sock"
+        assert config.tick(mut cli_cfg, 1000)
+        assert cli_cfg.socket_path == "/cli/x.sock"
+    }
+}
+
+test "ipc command parser" {
+    assert ipc.parse("call bar toggleCalendar") is .Calendar
+    assert ipc.parse("toggleAudio") is .Audio
+    assert ipc.parse("call bar widgets") is .Widgets
+    if ipc.parse("call bar widgets Focus timer") is .Widgets { page } {
+        assert page == "Focus timer"
+    } else {
+        assert false
+    }
+    assert ipc.parse("something else") is .Unknown
+}
+
+priv fn config_test_rejects(text: str) -> bool {
+    try { let _ = config.parse(text, theme.default(), 500, "")?; false } catch {
+        std.json.Bad { .. } => true,
+        std.Malformed { .. } => true,
+    }
+}
+
+test "config layout and widget menu parse ordered ids and defaults" {
+    let text = r##"{"layout":{"left":["workspaces","divider","title"],"right":["divider","clock"],"center":["media","widgets"]},"widgetMenu":["Focus timer","Hardware","Media"]}"##
+    let parsed = config.parse(text, theme.default(), 500, "") catch { _ => { assert false; return } }
+    let .Some(layout) = parsed.layout else { assert false; return }
+    assert layout.left.len() == 3 && layout.left[0] == "workspaces" && layout.left[1] == "divider" && layout.left[2] == "title"
+    assert layout.center.len() == 2 && layout.center[0] == "media" && layout.center[1] == "widgets"
+    assert layout.right.len() == 2 && layout.right[0] == "divider" && layout.right[1] == "clock"
+    let .Some(menu) = parsed.widget_menu else { assert false; return }
+    assert menu.len() == 3 && menu[0] == "Focus timer" && menu[1] == "Hardware" && menu[2] == "Media"
+
+    let partial = config.parse(r##"{"layout":{"left":["clock"]}}"##, theme.default(), 500, "") catch { _ => { assert false; return } }
+    let .Some(part_layout) = partial.layout else { assert false; return }
+    assert part_layout.left.len() == 1 && part_layout.left[0] == "clock"
+    assert part_layout.center.len() == 0 && part_layout.right.len() == 0
+    assert partial.widget_menu.is_none()
+
+    let empty = config.parse(r##"{"widgetMenu":[]}"##, theme.default(), 500, "") catch { _ => { assert false; return } }
+    let .Some(empty_menu) = empty.widget_menu else { assert false; return }
+    assert empty_menu.len() == 0
+    assert empty.layout.is_none()
+}
+
+test "config layout and widget menu reject invalid values" {
+    let bad = [
+        r##"{"layout":{"left":["clock"],"right":["clock"]}}"##,
+        r##"{"layout":{"left":["audio","audio"]}}"##,
+        r##"{"layout":{"left":["battery"]}}"##,
+        r##"{"layout":{"top":["clock"]}}"##,
+        r##"{"layout":{"left":"clock"}}"##,
+        r##"{"layout":{"left":[1]}}"##,
+        r##"{"layout":{"left":null}}"##,
+        r##"{"layout":[]}"##,
+        r##"{"layout":null}"##,
+        r##"{"layout":{"left":["clock"],"left":["audio"]}}"##,
+        r##"{"widgetMenu":["Battery"]}"##,
+        r##"{"widgetMenu":["Media","Media"]}"##,
+        r##"{"widgetMenu":"Media"}"##,
+        r##"{"widgetMenu":[2]}"##,
+        r##"{"widgetMenu":null}"##,
+    ]
+    for i in 0..bad.len() {
+        assert config_test_rejects(bad[i])
+    }
+}
+
+test "config reload resets removed theme and reload keys to built-in defaults" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null } {
+        std.sys.Env.Test.set("BLOODBAR_CONFIG", "/bloodbar-reset.json")
+        std.sys.write_text("/bloodbar-reset.json", r##"{"reloadMs":50,"height":44,"margin":20,"fontSize":18,"colors":{"background":"#112233"}}"##) catch { _ => { assert false; return } }
+        let cfg = config.init(config.resolve_path(""), "")
+        let built_in = theme.default()
+        assert cfg.reload_ms == 50
+        assert cfg.theme.height == 44.0
+        assert cfg.theme.margin == 20.0
+        assert cfg.theme.font_size == 18.0
+        assert std.f64.abs(cfg.theme.background.r - 17.0 / 255.0) < 0.001
+
+        std.sys.write_text("/bloodbar-reset.json", r##"{"reloadMs":50,"layout":{"left":["clock"]}}"##) catch { _ => { assert false; return } }
+        assert config.tick(mut cfg, 1000)
+        assert cfg.reload_ms == 50
+        assert cfg.theme.height == built_in.height
+        assert cfg.theme.margin == built_in.margin
+        assert cfg.theme.font_size == built_in.font_size
+        assert cfg.theme.background == built_in.background
+        assert cfg.layout.is_some()
+
+        std.sys.write_text("/bloodbar-reset.json", "{}") catch { _ => { assert false; return } }
+        assert config.tick(mut cfg, 2000)
+        assert cfg.reload_ms == 500
+        assert cfg.theme.height == built_in.height
+        assert cfg.theme.margin == built_in.margin
+        assert cfg.theme.font_size == built_in.font_size
+        assert cfg.theme.background == built_in.background
+        assert cfg.layout.is_none()
+    }
+}
+
+test "config invalid reload preserves last good theme reload and layout" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null } {
+        std.sys.Env.Test.set("BLOODBAR_CONFIG", "/bloodbar-bad-edit.json")
+        std.sys.write_text("/bloodbar-bad-edit.json", r##"{"reloadMs":50,"height":44,"colors":{"background":"#112233"},"layout":{"left":["clock"]}}"##) catch { _ => { assert false; return } }
+        let cfg = config.init(config.resolve_path(""), "")
+        assert cfg.theme.height == 44.0
+        assert cfg.reload_ms == 50
+        let good_bg = cfg.theme.background
+
+        std.sys.write_text("/bloodbar-bad-edit.json", r##"{"reloadMs":50,"height":"bad","layout":{"left":["nope"]}}"##) catch { _ => { assert false; return } }
+        let changed = config.tick(mut cfg, 1000)
+        assert !changed
+        assert cfg.theme.height == 44.0
+        assert cfg.reload_ms == 50
+        assert cfg.theme.background == good_bg
+        assert cfg.layout.is_some()
+        if cfg.layout is .Some(layout) { assert layout.left.len() == 1 && layout.left[0] == "clock" }
+    }
+}
+
+test "config reload updates layout and menu and keeps last good" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null } {
+        std.sys.Env.Test.set("BLOODBAR_CONFIG", "/bloodbar-layout.json")
+        std.sys.write_text("/bloodbar-layout.json", r##"{"reloadMs":50,"layout":{"left":["clock"]},"widgetMenu":["Hardware"]}"##) catch { _ => { assert false; return } }
+        let cfg = config.init(config.resolve_path(""), "")
+        assert cfg.layout.is_some()
+        assert cfg.widget_menu.is_some()
+        if cfg.layout is .Some(layout) { assert layout.left.len() == 1 && layout.left[0] == "clock" }
+        if cfg.widget_menu is .Some(menu) { assert menu.len() == 1 && menu[0] == "Hardware" }
+
+        std.sys.write_text("/bloodbar-layout.json", r##"{"reloadMs":50,"layout":{"left":["audio"]},"widgetMenu":["Bogus"]}"##) catch { _ => { assert false; return } }
+        assert !config.tick(mut cfg, 1000)
+        if cfg.layout is .Some(layout) { assert layout.left.len() == 1 && layout.left[0] == "clock" }
+        if cfg.widget_menu is .Some(menu) { assert menu.len() == 1 && menu[0] == "Hardware" }
+
+        std.sys.write_text("/bloodbar-layout.json", r##"{"reloadMs":50,"layout":{"right":["widgets","clock"]},"widgetMenu":[]}"##) catch { _ => { assert false; return } }
+        assert config.tick(mut cfg, 2000)
+        if cfg.layout is .Some(layout) {
+            assert layout.left.len() == 0
+            assert layout.right.len() == 2 && layout.right[0] == "widgets" && layout.right[1] == "clock"
+        } else {
+            assert false
+        }
+        if cfg.widget_menu is .Some(menu) {
+            assert menu.len() == 0
+        } else {
+            assert false
+        }
+
+        std.sys.write_text("/bloodbar-layout.json", r##"{"reloadMs":50}"##) catch { _ => { assert false; return } }
+        assert config.tick(mut cfg, 3000)
+        assert cfg.layout.is_none()
+        assert cfg.widget_menu.is_none()
+    }
+}
+
+test "config rejects malformed and out of range colors atomically" {
+    let bad = [
+        r##"{"background":"#12"}"##,
+        r##"{"background":"#gggggg"}"##,
+        r##"{"background":"123456"}"##,
+        r##"{"colors":{"background":"#ffffff00extra"}}"##,
+        r##"{"background":[1,2]}"##,
+        r##"{"background":[1,2,3,1,2]}"##,
+        r##"{"background":[1,2,"x"]}"##,
+        r##"{"background":[1,2,3,"x"]}"##,
+        r##"{"background":[300,0,0]}"##,
+        r##"{"background":[-1,0,0]}"##,
+        r##"{"background":[1,2,3,1.5]}"##,
+        r##"{"background":[1,2,3,-0.1]}"##,
+        r##"{"background":{"r":1,"g":2}}"##,
+        r##"{"background":{"r":1,"g":2,"b":3,"a":2}}"##,
+        r##"{"background":{"r":1,"g":2,"b":3,"x":4}}"##,
+        r##"{"background":{"r":"1","g":2,"b":3}}"##,
+        r##"{"background":{"r":1,"r":2,"g":2,"b":3}}"##,
+        r##"{"background":true}"##,
+        r##"{"colors":{"background":null}}"##,
+        r##"{"colors":null}"##,
+        r##"{"theme":null}"##,
+    ]
+    for i in 0..bad.len() {
+        assert config_test_rejects(bad[i])
+    }
+    let ok = config.parse(r##"{"background":"#00000000","popup":[255,128,0,1],"text":[1,1,1,1],"border":{"r":0,"g":0,"b":0,"a":0}}"##, theme.default(), 500, "") catch { _ => { assert false; return } }
+    assert std.f64.abs(ok.theme.background.a) < 0.001
+    assert std.f64.abs(ok.theme.popup.r - 1.0) < 0.001
+    assert std.f64.abs(ok.theme.popup.g - 128.0 / 255.0) < 0.001
+    assert ok.theme.text.r == 1.0
+    assert ok.theme.border.a == 0.0
+}
+
+test "config malformed color edit keeps last good and reports no apply" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null } {
+        std.sys.Env.Test.set("BLOODBAR_CONFIG", "/bloodbar-bad-color.json")
+        std.sys.write_text("/bloodbar-bad-color.json", r##"{"reloadMs":50,"height":40,"background":"#102030"}"##) catch { _ => { assert false; return } }
+        let cfg = config.init(config.resolve_path(""), "")
+        let good_bg = cfg.theme.background
+        assert cfg.theme.height == 40.0
+
+        std.sys.write_text("/bloodbar-bad-color.json", r##"{"reloadMs":50,"height":42,"background":"#12345zzz"}"##) catch { _ => { assert false; return } }
+        assert !config.tick(mut cfg, 1000)
+        assert cfg.theme.height == 40.0
+        assert cfg.theme.background == good_bg
+        assert cfg.error_reported
+
+        std.sys.write_text("/bloodbar-bad-color.json", r##"{"reloadMs":50,"height":42,"background":[300,0,0]}"##) catch { _ => { assert false; return } }
+        assert !config.tick(mut cfg, 2000)
+        assert cfg.theme.height == 40.0
+        assert cfg.theme.background == good_bg
+    }
+}
+
+test "config parse requires exactly one complete json object" {
+    let bad = [
+        r##"{"ipcSocket":"/bad.sock"} trailing"##,
+        r##"{"ipcSocket":"/bad.sock"} {"ipcSocket":"/second.sock"}"##,
+        r##"{"ipcSocket":"/bad.sock"}]"##,
+        r##"{"ipcSocket":"/bad.sock","unknown":tru}"##,
+        r##"{"ipcSocket":"/bad.sock","unknown":{"deep":}}"##,
+        r##"{"ipcSocket":"/bad.sock","unknown":[1,]}"##,
+        r##"[]"##,
+        r##"null"##,
+        r##""text""##,
+        "",
+    ]
+    for i in 0..bad.len() {
+        assert config_test_rejects(bad[i])
+    }
+    let ok = config.parse(" \n\t{\"ipcSocket\":\"/ok.sock\"}\r\n ", theme.default(), 500, "/fallback.sock") catch { _ => { assert false; return } }
+    assert ok.socket_path == "/ok.sock"
+}
+
+test "config invalid initial file rejects trailing junk and invalid unknown fields" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null } {
+        std.sys.Env.Test.set("BLOODBAR_CONFIG", "/bloodbar-initial-trailing.json")
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/7")
+        std.sys.Env.Test.unset("BLOODBAR_IPC")
+        let bad = [
+            r##"{"height":40,"ipcSocket":"/json/bad.sock"} trailing"##,
+            r##"{"height":40,"ipcSocket":"/json/bad.sock"} {"height":41}"##,
+            r##"{"height":40,"ipcSocket":"/json/bad.sock","unknown":tru}"##,
+        ]
+        for i in 0..bad.len() {
+            std.sys.write_text("/bloodbar-initial-trailing.json", bad[i]) catch { _ => { assert false; return } }
+            let cfg = config.init(config.resolve_path(""), "")
+            assert !cfg.loaded
+            assert cfg.socket_path == "/run/user/7/bloodbar.sock"
+            assert cfg.theme.height == 34.0
+        }
+    }
+}
+
+test "config invalid reload preserves prior settings and socket" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null } {
+        std.sys.Env.Test.set("BLOODBAR_CONFIG", "/bloodbar-reload-trailing.json")
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/7")
+        std.sys.Env.Test.unset("BLOODBAR_IPC")
+        std.sys.write_text("/bloodbar-reload-trailing.json", r##"{"reloadMs":80,"height":42,"ipcSocket":"/json/good.sock","layout":{"left":["clock"]}}"##) catch { _ => { assert false; return } }
+        let cfg = config.init(config.resolve_path(""), "")
+        assert cfg.socket_path == "/json/good.sock"
+        assert cfg.theme.height == 42.0
+        assert cfg.reload_ms == 80
+        let bad = [
+            r##"{"reloadMs":50,"height":50,"ipcSocket":"/json/bad.sock"} trailing"##,
+            r##"{"reloadMs":50,"height":50,"ipcSocket":"/json/bad.sock"} {"height":51}"##,
+            r##"{"reloadMs":50,"height":50,"ipcSocket":"/json/bad.sock","unknown":tru}"##,
+        ]
+        for i in 0..bad.len() {
+            std.sys.write_text("/bloodbar-reload-trailing.json", bad[i]) catch { _ => { assert false; return } }
+            assert !config.tick(mut cfg, 1000 * (i.to_i64() + 1))
+            assert cfg.socket_path == "/json/good.sock"
+            assert cfg.theme.height == 42.0
+            assert cfg.reload_ms == 80
+            if cfg.layout is .Some(layout) { assert layout.left.len() == 1 && layout.left[0] == "clock" } else { assert false }
+        }
+    }
+}
+
+test "config invalid initial file is not reread until it changes" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null } {
+        std.sys.Env.Test.set("BLOODBAR_CONFIG", "/bloodbar-initial-bad.json")
+        std.sys.write_text("/bloodbar-initial-bad.json", r##"{"height":999,"layout":{"left":["nope"]}}"##) catch { _ => { assert false; return } }
+        let cfg = config.init(config.resolve_path(""), "")
+        assert !cfg.loaded
+        assert cfg.theme.height == 34.0
+        assert !config.tick(mut cfg, 1000)
+        assert !config.tick(mut cfg, 2000)
+        std.sys.write_text("/bloodbar-initial-bad.json", r##"{"height":40}"##) catch { _ => { assert false; return } }
+        assert config.tick(mut cfg, 3000)
+        assert cfg.loaded
+        assert cfg.theme.height == 40.0
+    }
+}
+
+priv fn layout_examples_path(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dirs = ["examples/layouts", "../examples/layouts", "../../examples/layouts"]
+    let i: u64 = 0
+    while i < dirs.len() {
+        let candidate = "${dirs[i]}/${name}"
+        if std.sys.Fs.exists(candidate)? { return candidate }
+        i += 1
+    }
+    "examples/layouts/${name}"
+}
+
+test "layout examples parse and have no ipc socket" {
+    provide { std.sys.Host } {
+        let min_path = layout_examples_path("minimal.json") catch { _ => { assert false; return } }
+        let min_text = std.sys.Fs.read_text(min_path) catch { _ => { assert false; return } }
+        assert !min_text.contains("ipcSocket")
+        let min_parsed = config.parse(min_text, theme.default(), 500, "/fallback.sock") catch { _ => { assert false; return } }
+        assert min_parsed.socket_path == "/fallback.sock"
+        let .Some(min_layout) = min_parsed.layout else { assert false; return }
+        assert min_layout.left.len() == 2 && min_layout.left[0] == "workspaces" && min_layout.left[1] == "title"
+        assert min_layout.center.len() == 1 && min_layout.center[0] == "clock"
+        assert min_layout.right.len() == 4 && min_layout.right[0] == "audio" && min_layout.right[3] == "tray"
+        assert min_parsed.widget_menu.is_none()
+
+        let rearr_path = layout_examples_path("rearranged.json") catch { _ => { assert false; return } }
+        let rearr_text = std.sys.Fs.read_text(rearr_path) catch { _ => { assert false; return } }
+        assert !rearr_text.contains("ipcSocket")
+        let rearr_parsed = config.parse(rearr_text, theme.default(), 500, "/fallback.sock") catch { _ => { assert false; return } }
+        assert rearr_parsed.socket_path == "/fallback.sock"
+        let .Some(rearr_layout) = rearr_parsed.layout else { assert false; return }
+        assert rearr_layout.left.len() == 4 && rearr_layout.left[1] == "clock" && rearr_layout.left[2] == "widgets"
+        assert rearr_layout.center.len() == 0
+        assert rearr_layout.right.len() == 8 && rearr_layout.right[3] == "memory" && rearr_layout.right[4] == "cpu"
+        let .Some(rearr_menu) = rearr_parsed.widget_menu else { assert false; return }
+        assert rearr_menu.len() == 7 && rearr_menu[0] == "Focus timer" && rearr_menu[1] == "Media" && rearr_menu[2] == "Hardware"
+        assert rearr_menu[6] == "Clipboard"
+    }
+}

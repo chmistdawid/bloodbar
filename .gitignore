@@ -1,0 +1,33 @@
+# Build output
+build/
+
+# Blood store and generated caches
+.blood/
+__pycache__/
+*.pyc
+
+# Runtime and local state
+*.sock
+*.log
+
+# Local configuration and temporary previews
+/config.json
+/preview.json
+*.local.json
+
+# Vendored checkout metadata (do not commit nested repository state)
+/vendor/libwayland-blood/.git/
+
+# Editor and OS files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+*.orig
+*.rej
+.idea/
+.vscode/
+.direnv/
+.env
+.env.*

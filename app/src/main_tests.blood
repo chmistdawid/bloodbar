@@ -1,0 +1,84 @@
+/// CLI parsing and terminal action tests.
+namespace bloodbar
+
+priv fn main_test_args(items: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        out.push(items[i].clone())
+    }
+    out
+}
+
+test "main cli bar parses flags and rejects bad arguments" {
+    let ok = cli_parse_bar(main_test_args(["--config", "/tmp/cfg.json", "--socket", "/tmp/bar.sock"]))
+    assert ok.error.is_empty()
+    assert ok.config_path == "/tmp/cfg.json"
+    assert ok.socket_arg == "/tmp/bar.sock"
+
+    let ipc_socket = cli_parse_bar(main_test_args(["--ipc-socket", "/tmp/ipc.sock"]))
+    assert ipc_socket.error.is_empty()
+    assert ipc_socket.socket_arg == "/tmp/ipc.sock"
+
+    assert !cli_parse_bar(main_test_args(["--config"])).error.is_empty()
+    assert !cli_parse_bar(main_test_args(["--socket"])).error.is_empty()
+    assert !cli_parse_bar(main_test_args(["--ipc-socket"])).error.is_empty()
+    let unknown = cli_parse_bar(main_test_args(["--bogus"]))
+    assert unknown.error.contains("unknown option")
+    let positional = cli_parse_bar(main_test_args(["extra"]))
+    assert positional.error.contains("unexpected argument")
+}
+
+test "main cli ipc parses flags and rejects bad arguments" {
+    let ok = cli_parse_ipc(main_test_args(["ipc", "--config", "/tmp/cfg.json", "--path", "/tmp/legacy", "--socket", "/tmp/bar.sock", "call", "bar", "widgets", "Focus", "timer"]))
+    assert ok.error.is_empty()
+    assert ok.config_path == "/tmp/cfg.json"
+    assert ok.socket_arg == "/tmp/bar.sock"
+    assert ok.target == "bar"
+    assert ok.func == "widgets"
+    assert ok.page == "Focus timer"
+
+    let ipc_socket = cli_parse_ipc(main_test_args(["ipc", "--ipc-socket", "/tmp/ipc.sock", "call", "bar", "toggleAudio"]))
+    assert ipc_socket.error.is_empty()
+    assert ipc_socket.socket_arg == "/tmp/ipc.sock"
+    assert ipc_socket.func == "toggleAudio"
+
+    assert !cli_parse_ipc(main_test_args(["ipc", "--config"])).error.is_empty()
+    assert !cli_parse_ipc(main_test_args(["ipc", "--socket"])).error.is_empty()
+    assert !cli_parse_ipc(main_test_args(["ipc", "--ipc-socket"])).error.is_empty()
+    assert !cli_parse_ipc(main_test_args(["ipc", "--path"])).error.is_empty()
+    assert cli_parse_ipc(main_test_args(["ipc", "--bogus", "call", "bar", "toggleCalendar"])).error.contains("unknown option")
+    assert cli_parse_ipc(main_test_args(["ipc", "junk", "call", "bar", "toggleCalendar"])).error.contains("unexpected argument")
+    assert !cli_parse_ipc(main_test_args(["ipc", "call"])).error.is_empty()
+}
+
+test "main terminal actions honor TERMINAL executable without shell parsing" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.unset("TERMINAL")
+        assert terminal_program() == "ghostty"
+        let default_acts = actions.new()
+        let default_args: Vec<str> = []
+        default_args.push("-e")
+        default_args.push("htop")
+        terminal_exec(mut default_acts, move default_args)
+        assert default_acts.items.len() == 1u64
+        assert default_acts.items[0].program == "ghostty"
+        assert default_acts.items[0].args.len() == 2u64
+        assert default_acts.items[0].args[0] == "-e"
+        assert default_acts.items[0].args[1] == "htop"
+
+        std.sys.Env.Test.set("TERMINAL", "/opt/my terminal")
+        let terminal_acts = actions.new()
+        let terminal_args: Vec<str> = []
+        terminal_args.push("-e")
+        terminal_args.push("htop")
+        terminal_exec(mut terminal_acts, move terminal_args)
+        assert terminal_acts.items[0].program == "/opt/my terminal"
+        assert terminal_acts.items[0].args.len() == 2u64
+        assert terminal_acts.items[0].args[1] == "htop"
+
+        std.sys.Env.Test.set("TERMINAL", "")
+        assert terminal_program() == "ghostty"
+        std.sys.Env.Test.set("TERMINAL", "/bin/term; echo injected")
+        assert terminal_program() == "/bin/term; echo injected"
+    }
+}

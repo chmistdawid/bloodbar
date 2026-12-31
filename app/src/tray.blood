@@ -1,0 +1,2478 @@
+/// StatusNotifierItem host, watcher, icons, DBusMenu popup and drawing.
+/// Direct libdbus-1 and gdk-pixbuf FFI; see TRAY.md for manifest and provide wiring.
+namespace bloodbar
+
+// D-Bus basic type codes (dbus-protocol.h).
+priv const T_INVALID: i32 = 0
+priv const T_BYTE: i32 = 121
+priv const T_BOOLEAN: i32 = 98
+priv const T_I16: i32 = 110
+priv const T_U16: i32 = 113
+priv const T_I32: i32 = 105
+priv const T_U32: i32 = 117
+priv const T_I64: i32 = 120
+priv const T_U64: i32 = 116
+priv const T_DOUBLE: i32 = 100
+priv const T_STRING: i32 = 115
+priv const T_OBJECT_PATH: i32 = 111
+priv const T_SIGNATURE: i32 = 103
+priv const T_UNIX_FD: i32 = 104
+priv const T_ARRAY: i32 = 97
+priv const T_VARIANT: i32 = 118
+priv const T_STRUCT: i32 = 114
+priv const T_DICT_ENTRY: i32 = 101
+
+priv const MSG_METHOD_CALL: i32 = 1
+priv const MSG_METHOD_RETURN: i32 = 2
+priv const MSG_ERROR: i32 = 3
+priv const MSG_SIGNAL: i32 = 4
+
+priv const BUS_SESSION: i32 = 0
+priv const NAME_DO_NOT_QUEUE: u32 = 4
+priv const NAME_REPLY_PRIMARY: i32 = 1
+priv const NAME_REPLY_ALREADY: i32 = 4
+
+priv const WATCHER_NAME: str = "org.kde.StatusNotifierWatcher"
+priv const WATCHER_PATH: str = "/StatusNotifierWatcher"
+priv const WATCHER_IFACE: str = "org.kde.StatusNotifierWatcher"
+priv const ITEM_IFACE: str = "org.kde.StatusNotifierItem"
+priv const ITEM_PATH: str = "/StatusNotifierItem"
+priv const MENU_IFACE: str = "com.canonical.dbusmenu"
+priv const PROPS_IFACE: str = "org.freedesktop.DBus.Properties"
+priv const DBUS_IFACE: str = "org.freedesktop.DBus"
+
+priv const MENU_WIDTH: f64 = 250.0
+priv const MENU_PAD: f64 = 12.0
+priv const MENU_ROW: f64 = 28.0
+priv const MENU_SEP: f64 = 9.0
+priv const ICON_MISS_BACKOFF_NS: u64 = 30_000_000_000u64
+
+// DBusError layout on 64-bit: name, message, 5 bitfields + 4-byte pad, padding1.
+@repr(C)
+@derive(Copy)
+struct Err {
+    name: u64
+    message: u64
+    bits: u32
+    pad: u32
+    padding1: u64
+}
+
+// DBusMessageIter is opaque and must match libdbus's 72-byte layout on 64-bit.
+@repr(C)
+struct Iter {
+    d1: u64
+    d2: u64
+    d3: u32
+    d4: i32
+    d5: i32
+    d6: i32
+    d7: i32
+    d8: i32
+    d9: i32
+    d10: i32
+    d11: i32
+    pad1: i32
+    pad2: u64
+    pad3: u64
+}
+
+pub shareable extern service TrayC {
+    fn dbus_error_init(mut err: Err) = "dbus_error_init";
+    fn dbus_error_free(mut err: Err) = "dbus_error_free";
+    fn dbus_validate_bus_name(@ptr name: [u8], err: u64) -> u32 = "dbus_validate_bus_name";
+    fn dbus_validate_path(@ptr path: [u8], err: u64) -> u32 = "dbus_validate_path";
+    fn dbus_validate_interface(@ptr name: [u8], err: u64) -> u32 = "dbus_validate_interface";
+    fn dbus_validate_member(@ptr name: [u8], err: u64) -> u32 = "dbus_validate_member";
+    fn dbus_validate_error_name(@ptr name: [u8], err: u64) -> u32 = "dbus_validate_error_name";
+    fn dbus_validate_utf8(@ptr text: [u8], err: u64) -> u32 = "dbus_validate_utf8";
+    fn dbus_bus_get_private(kind: i32, mut err: Err) -> u64 = "dbus_bus_get_private";
+    fn dbus_connection_close(conn: u64) = "dbus_connection_close";
+    fn dbus_connection_unref(conn: u64) = "dbus_connection_unref";
+    fn dbus_connection_set_exit_on_disconnect(conn: u64, yes: u32) = "dbus_connection_set_exit_on_disconnect";
+    fn dbus_bus_get_unique_name(conn: u64) -> u64 = "dbus_bus_get_unique_name";
+    fn dbus_bus_request_name(conn: u64, @ptr name: [u8], flags: u32, mut err: Err) -> i32 = "dbus_bus_request_name";
+    fn dbus_bus_release_name(conn: u64, @ptr name: [u8], mut err: Err) -> i32 = "dbus_bus_release_name";
+    fn dbus_bus_add_match(conn: u64, @ptr rule: [u8], mut err: Err) = "dbus_bus_add_match";
+    fn dbus_connection_read_write(conn: u64, timeout_ms: i32) -> u32 = "dbus_connection_read_write";
+    fn dbus_connection_pop_message(conn: u64) -> u64 = "dbus_connection_pop_message";
+    fn dbus_connection_send(conn: u64, msg: u64, mut serial: u32) -> u32 = "dbus_connection_send";
+    fn dbus_connection_flush(conn: u64) = "dbus_connection_flush";
+    fn dbus_connection_send_with_reply_and_block(conn: u64, msg: u64, timeout_ms: i32, mut err: Err) -> u64 = "dbus_connection_send_with_reply_and_block";
+    fn dbus_message_get_reply_serial(msg: u64) -> u32 = "dbus_message_get_reply_serial";
+
+    fn dbus_message_new(kind: i32) -> u64 = "dbus_message_new";
+    fn dbus_message_new_method_call(@ptr dest: [u8], @ptr path: [u8], @ptr iface: [u8], @ptr method: [u8]) -> u64 = "dbus_message_new_method_call";
+    fn dbus_message_new_method_return(call: u64) -> u64 = "dbus_message_new_method_return";
+    fn dbus_message_new_error(call: u64, @ptr name: [u8], @ptr message: [u8]) -> u64 = "dbus_message_new_error";
+    fn dbus_message_new_signal(@ptr path: [u8], @ptr iface: [u8], @ptr member: [u8]) -> u64 = "dbus_message_new_signal";
+    fn dbus_message_unref(msg: u64) = "dbus_message_unref";
+    fn dbus_message_set_no_reply(msg: u64, no_reply: u32) = "dbus_message_set_no_reply";
+
+    fn dbus_message_get_type(msg: u64) -> i32 = "dbus_message_get_type";
+    fn dbus_message_get_path(msg: u64) -> u64 = "dbus_message_get_path";
+    fn dbus_message_get_interface(msg: u64) -> u64 = "dbus_message_get_interface";
+    fn dbus_message_get_member(msg: u64) -> u64 = "dbus_message_get_member";
+    fn dbus_message_get_sender(msg: u64) -> u64 = "dbus_message_get_sender";
+    fn dbus_message_get_error_name(msg: u64) -> u64 = "dbus_message_get_error_name";
+
+    fn dbus_message_iter_init(msg: u64, mut iter: Iter) -> u32 = "dbus_message_iter_init";
+    fn dbus_message_iter_init_append(msg: u64, mut iter: Iter) = "dbus_message_iter_init_append";
+    fn dbus_message_iter_get_arg_type(mut iter: Iter) -> i32 = "dbus_message_iter_get_arg_type";
+    fn dbus_message_iter_get_element_type(mut iter: Iter) -> i32 = "dbus_message_iter_get_element_type";
+    fn dbus_message_iter_has_next(mut iter: Iter) -> u32 = "dbus_message_iter_has_next";
+    fn dbus_message_iter_next(mut iter: Iter) -> u32 = "dbus_message_iter_next";
+    fn dbus_message_iter_recurse(mut iter: Iter, mut child: Iter) = "dbus_message_iter_recurse";
+    fn dbus_message_iter_get_basic_str(mut iter: Iter, mut out: u64) = "dbus_message_iter_get_basic";
+    fn dbus_message_iter_get_basic_i32(mut iter: Iter, mut out: i32) = "dbus_message_iter_get_basic";
+    fn dbus_message_iter_get_basic_u32(mut iter: Iter, mut out: u32) = "dbus_message_iter_get_basic";
+    fn dbus_message_iter_get_basic_u8(mut iter: Iter, mut out: u8) = "dbus_message_iter_get_basic";
+    fn dbus_message_iter_append_basic_u8(mut iter: Iter, kind: i32, mut value: u8) -> u32 = "dbus_message_iter_append_basic";
+    fn dbus_message_iter_get_fixed_array_bytes(mut iter: Iter, mut out: u64, mut n: i32) = "dbus_message_iter_get_fixed_array";
+    fn dbus_message_iter_append_basic_i32(mut iter: Iter, kind: i32, mut value: i32) -> u32 = "dbus_message_iter_append_basic";
+    fn dbus_message_iter_append_basic_u32(mut iter: Iter, kind: i32, mut value: u32) -> u32 = "dbus_message_iter_append_basic";
+    fn dbus_message_iter_append_basic_str(mut iter: Iter, kind: i32, mut value: u64) -> u32 = "dbus_message_iter_append_basic";
+    fn dbus_message_iter_open_container(mut parent: Iter, kind: i32, sig: u64, mut child: Iter) -> u32 = "dbus_message_iter_open_container";
+    fn dbus_message_iter_close_container(mut parent: Iter, mut child: Iter) -> u32 = "dbus_message_iter_close_container";
+    fn dbus_message_iter_abandon_container(mut parent: Iter, mut child: Iter) = "dbus_message_iter_abandon_container";
+
+    fn strlen(ptr: u64) -> u64 = "strlen";
+    fn strdup(@ptr s: [u8]) -> u64 = "strdup";
+    fn free(ptr: u64) = "free";
+    fn memcpy_bytes(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memcpy";
+    fn getpid() -> i32 = "getpid";
+
+    fn gdk_pixbuf_new_from_file_at_scale(@ptr path: [u8], width: i32, height: i32, preserve_aspect: i32, err: u64) -> u64 = "gdk_pixbuf_new_from_file_at_scale";
+    fn gdk_pixbuf_get_width(pb: u64) -> i32 = "gdk_pixbuf_get_width";
+    fn gdk_pixbuf_get_height(pb: u64) -> i32 = "gdk_pixbuf_get_height";
+    fn gdk_pixbuf_get_rowstride(pb: u64) -> i32 = "gdk_pixbuf_get_rowstride";
+    fn gdk_pixbuf_get_n_channels(pb: u64) -> i32 = "gdk_pixbuf_get_n_channels";
+    fn gdk_pixbuf_get_pixels(pb: u64) -> u64 = "gdk_pixbuf_get_pixels";
+    fn g_object_unref(obj: u64) = "g_object_unref";
+}
+
+@derive(Copy, Eq)
+pub enum TrayStatus { Passive, Active, NeedsAttention }
+
+pub struct TrayItem {
+    pub id: str
+    pub title: str
+    pub tooltip_title: str
+    pub icon_name: str
+    pub icon: Option<Image>
+    pub status: TrayStatus
+    pub only_menu: bool
+    pub has_menu: bool
+    // integration fields
+    priv service: str
+    priv path: str
+    priv registration: str
+    priv owner_unique: str
+    priv icon_theme_path: str
+    priv normal_icon_name: str
+    priv attention_icon_name: str
+    priv normal_pixmap: Option<Image>
+    priv attention_pixmap: Option<Image>
+    priv menu_path: str
+    priv tooltip_desc: str
+    priv loaded_key: str
+    priv loaded_ok: bool
+    priv icon_retry_ns: u64
+    priv dirty: bool
+    priv fetching: bool
+}
+
+priv struct MenuEntry {
+    id: i32
+    label: str
+    enabled: bool
+    visible: bool
+    separator: bool
+    toggle: u8
+    checked: bool
+    submenu: bool
+}
+
+pub struct TrayState {
+    pub items: Vec<TrayItem>
+    priv conn: u64
+    priv unique_name: str
+    priv watcher_owned: bool
+    priv watcher_has_host: bool
+    priv host_name: str
+    priv host_owned: bool
+    priv next_reconnect_ms: i64
+    priv menu_open: bool
+    priv menu_item_index: u64
+    priv menu_service: str
+    priv menu_path: str
+    priv menu_parent: i32
+    priv menu_stack: Vec<i32>
+    priv menu_entries: Vec<MenuEntry>
+    priv menu_sel: u64
+    priv menu_dirty: bool
+    priv pending: Vec<PendingItem>
+    priv pending_calls: Vec<PendingProps>
+}
+
+priv struct Props {
+    id: str
+    title: str
+    status: str
+    normal_icon_name: str
+    attention_icon_name: str
+    icon_theme_path: str
+    menu_path: str
+    only_menu: bool
+    tooltip_title: str
+    tooltip_desc: str
+    normal_pixmap: Option<Image>
+    attention_pixmap: Option<Image>
+}
+
+priv struct ItemRef {
+    service: str
+    path: str
+    registration: str
+}
+
+priv struct PendingItem {
+    service: str
+    path: str
+    registration: str
+    owner_hint: str
+}
+
+priv struct PendingProps {
+    serial: u32
+    deadline_ns: u64
+    registration: str
+    service: str
+    path: str
+}
+
+// ---------- small FFI helpers ----------
+
+priv fn err_zero() -> Err {
+    Err { name: 0, message: 0, bits: 0, pad: 0, padding1: 0 }
+}
+
+priv fn iter_zero() -> Iter {
+    Iter { d1: 0, d2: 0, d3: 0, d4: 0, d5: 0, d6: 0, d7: 0, d8: 0, d9: 0, d10: 0, d11: 0, pad1: 0, pad2: 0, pad3: 0 }
+}
+
+priv fn nul_bytes(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1)
+    b.push_str(s)
+    b.push_byte(0)
+    b
+}
+
+priv fn has_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0 { return true }
+    }
+    false
+}
+
+priv fn dbus_valid_bus_name(s: str) -> bool needs { TrayC } {
+    if s.is_empty() || has_nul(s) { return false }
+    let b = nul_bytes(s)
+    TrayC.dbus_validate_bus_name(b.view_of(), 0) != 0
+}
+
+priv fn dbus_valid_path(s: str) -> bool needs { TrayC } {
+    if s.is_empty() || has_nul(s) { return false }
+    let b = nul_bytes(s)
+    TrayC.dbus_validate_path(b.view_of(), 0) != 0
+}
+
+priv fn dbus_valid_interface(s: str) -> bool needs { TrayC } {
+    if s.is_empty() || has_nul(s) { return false }
+    let b = nul_bytes(s)
+    TrayC.dbus_validate_interface(b.view_of(), 0) != 0
+}
+
+priv fn dbus_valid_member(s: str) -> bool needs { TrayC } {
+    if s.is_empty() || has_nul(s) { return false }
+    let b = nul_bytes(s)
+    TrayC.dbus_validate_member(b.view_of(), 0) != 0
+}
+
+priv fn dbus_valid_error_name(s: str) -> bool needs { TrayC } {
+    if s.is_empty() || has_nul(s) { return false }
+    let b = nul_bytes(s)
+    TrayC.dbus_validate_error_name(b.view_of(), 0) != 0
+}
+
+priv fn dbus_valid_utf8(s: str) -> bool needs { TrayC } {
+    if has_nul(s) { return false }
+    let b = nul_bytes(s)
+    TrayC.dbus_validate_utf8(b.view_of(), 0) != 0
+}
+
+priv fn dup_cstr(s: str) -> u64 needs { TrayC } {
+    let b = nul_bytes(s)
+    TrayC.strdup(b.view_of())
+}
+
+priv fn copy_cstr(ptr: u64) -> str needs { TrayC } {
+    if ptr == 0 { return "" }
+    let n = TrayC.strlen(ptr)
+    if n == 0 { return "" }
+    let buf = std.bytes.Bytes.zeroed(n)
+    let _ = TrayC.memcpy_bytes(mut buf.slice_mut(0, n), ptr, n)
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+
+priv fn add_cstr_match(conn: u64, rule: str) -> bool needs { TrayC } {
+    if conn == 0 || !dbus_valid_utf8(rule) { return false }
+    let err = err_zero()
+    let b = nul_bytes(rule)
+    TrayC.dbus_bus_add_match(conn, b.view_of(), mut err)
+    let ok = err.name == 0
+    if err.name != 0 { TrayC.dbus_error_free(mut err) }
+    ok
+}
+
+priv fn open_child(mut parent: Iter, kind: i32, sig: u64) -> Iter needs { TrayC } {
+    let child = iter_zero()
+    let _ = TrayC.dbus_message_iter_open_container(mut parent, kind, sig, mut child)
+    child
+}
+
+priv fn close_child(mut parent: Iter, mut child: Iter) needs { TrayC } {
+    let _ = TrayC.dbus_message_iter_close_container(mut parent, mut child)
+}
+
+priv fn add_str(mut it: Iter, kind: i32, s: str) needs { TrayC } {
+    if !dbus_valid_utf8(s) { return }
+    let p = dup_cstr(s)
+    let v = p
+    let _ = TrayC.dbus_message_iter_append_basic_str(mut it, kind, mut v)
+    TrayC.free(p)
+}
+
+priv fn add_i32(mut it: Iter, v: i32) needs { TrayC } {
+    let x = v
+    let _ = TrayC.dbus_message_iter_append_basic_i32(mut it, T_I32, mut x)
+}
+
+priv fn add_u32(mut it: Iter, kind: i32, v: u32) needs { TrayC } {
+    let x = v
+    let _ = TrayC.dbus_message_iter_append_basic_u32(mut it, kind, mut x)
+}
+
+priv fn add_bool(mut it: Iter, v: bool) needs { TrayC } {
+    let x: u32 = if v { 1 } else { 0 }
+    let _ = TrayC.dbus_message_iter_append_basic_u32(mut it, T_BOOLEAN, mut x)
+}
+
+priv fn add_variant_str(mut parent: Iter, sig: u64, s: str) needs { TrayC } {
+    let var = open_child(mut parent, T_VARIANT, sig)
+    add_str(mut var, T_STRING, s)
+    close_child(mut parent, mut var)
+}
+
+priv fn add_variant_bool(mut parent: Iter, v: bool) needs { TrayC } {
+    let var = open_child(mut parent, T_VARIANT, std.ffi.CStr.as_ptr(c"b"))
+    add_bool(mut var, v)
+    close_child(mut parent, mut var)
+}
+
+priv fn add_variant_i32(mut parent: Iter, v: i32) needs { TrayC } {
+    let var = open_child(mut parent, T_VARIANT, std.ffi.CStr.as_ptr(c"i"))
+    add_i32(mut var, v)
+    close_child(mut parent, mut var)
+}
+
+priv fn add_variant_str_array(mut parent: Iter, vals: Vec<str>) needs { TrayC } {
+    let var = open_child(mut parent, T_VARIANT, std.ffi.CStr.as_ptr(c"as"))
+    let arr = open_child(mut var, T_ARRAY, std.ffi.CStr.as_ptr(c"s"))
+    for i in 0..vals.len() {
+        if vals.get_view(i) is .Some(v) { add_str(mut arr, T_STRING, v) }
+    }
+    close_child(mut var, mut arr)
+    close_child(mut parent, mut var)
+}
+
+priv fn new_call(dest: str, path: str, iface: str, member: str) -> u64 needs { TrayC } {
+    if !dbus_valid_bus_name(dest) || !dbus_valid_path(path) || !dbus_valid_interface(iface) || !dbus_valid_member(member) {
+        return 0
+    }
+    let d = nul_bytes(dest)
+    let p = nul_bytes(path)
+    let i = nul_bytes(iface)
+    let m = nul_bytes(member)
+    TrayC.dbus_message_new_method_call(d.view_of(), p.view_of(), i.view_of(), m.view_of())
+}
+
+priv fn send_now(conn: u64, msg: u64) -> bool needs { TrayC } {
+    if conn == 0 || msg == 0 { return false }
+    let serial: u32 = 0
+    let ok = TrayC.dbus_connection_send(conn, msg, mut serial)
+    TrayC.dbus_connection_flush(conn)
+    ok != 0
+}
+
+priv fn send_async_serial(conn: u64, msg: u64) -> u32 needs { TrayC } {
+    if conn == 0 || msg == 0 { return 0 }
+    let serial: u32 = 0
+    let ok = TrayC.dbus_connection_send(conn, msg, mut serial)
+    TrayC.dbus_connection_flush(conn)
+    TrayC.dbus_message_unref(msg)
+    if ok != 0 { serial } else { 0 }
+}
+
+priv fn send_void_call(conn: u64, msg: u64) -> bool needs { TrayC } {
+    if msg != 0 { TrayC.dbus_message_set_no_reply(msg, 1) }
+    send_now(conn, msg)
+}
+
+priv fn call_sync(conn: u64, msg: u64, timeout_ms: i32) -> u64 needs { TrayC } {
+    if conn == 0 || msg == 0 { return 0 }
+    let err = err_zero()
+    let reply = TrayC.dbus_connection_send_with_reply_and_block(conn, msg, timeout_ms, mut err)
+    if err.name != 0 { TrayC.dbus_error_free(mut err) }
+    reply
+}
+
+priv fn send_call_sync(conn: u64, msg: u64, timeout_ms: i32) -> u64 needs { TrayC } {
+    if msg == 0 { return 0 }
+    let reply = call_sync(conn, msg, timeout_ms)
+    TrayC.dbus_message_unref(msg)
+    reply
+}
+
+priv fn send_call_void(conn: u64, msg: u64) -> bool needs { TrayC } {
+    if msg == 0 { return false }
+    let ok = send_void_call(conn, msg)
+    TrayC.dbus_message_unref(msg)
+    ok
+}
+
+priv fn reply_empty(conn: u64, call: u64) needs { TrayC } {
+    let reply = TrayC.dbus_message_new_method_return(call)
+    if reply != 0 {
+        let _ = send_now(conn, reply)
+        TrayC.dbus_message_unref(reply)
+    }
+}
+
+priv fn reply_error(conn: u64, call: u64, name: str, message: str) needs { TrayC } {
+    if conn == 0 || call == 0 || !dbus_valid_error_name(name) || !dbus_valid_utf8(message) { return }
+    let n = nul_bytes(name)
+    let m = nul_bytes(message)
+    let reply = TrayC.dbus_message_new_error(call, n.view_of(), m.view_of())
+    if reply != 0 {
+        let _ = send_now(conn, reply)
+        TrayC.dbus_message_unref(reply)
+    }
+}
+
+priv fn new_signal_msg(path: str, iface: str, member: str) -> u64 needs { TrayC } {
+    if !dbus_valid_path(path) || !dbus_valid_interface(iface) || !dbus_valid_member(member) { return 0 }
+    let p = nul_bytes(path)
+    let i = nul_bytes(iface)
+    let m = nul_bytes(member)
+    TrayC.dbus_message_new_signal(p.view_of(), i.view_of(), m.view_of())
+}
+
+// Reading helpers. Each reads the current iterator position without advancing.
+priv fn cur_type(mut it: Iter) -> i32 needs { TrayC } {
+    TrayC.dbus_message_iter_get_arg_type(mut it)
+}
+
+priv fn cur_str(mut it: Iter) -> str needs { TrayC } {
+    let k = cur_type(mut it)
+    if k != T_STRING && k != T_OBJECT_PATH && k != T_SIGNATURE { return "" }
+    let p: u64 = 0
+    TrayC.dbus_message_iter_get_basic_str(mut it, mut p)
+    copy_cstr(p)
+}
+
+priv fn cur_i32(mut it: Iter) -> i32 needs { TrayC } {
+    if cur_type(mut it) != T_I32 { return 0 }
+    let v: i32 = 0
+    TrayC.dbus_message_iter_get_basic_i32(mut it, mut v)
+    v
+}
+
+priv fn cur_u32(mut it: Iter) -> u32 needs { TrayC } {
+    if cur_type(mut it) != T_U32 { return 0 }
+    let v: u32 = 0
+    TrayC.dbus_message_iter_get_basic_u32(mut it, mut v)
+    v
+}
+
+priv fn cur_bool(mut it: Iter) -> bool needs { TrayC } {
+    if cur_type(mut it) != T_BOOLEAN { return false }
+    let v: u32 = 0
+    TrayC.dbus_message_iter_get_basic_u32(mut it, mut v)
+    v != 0
+}
+
+priv fn advance(mut it: Iter) -> bool needs { TrayC } {
+    TrayC.dbus_message_iter_next(mut it) != 0
+}
+
+priv fn take_str(mut it: Iter) -> str needs { TrayC } {
+    let v = cur_str(mut it)
+    let _ = advance(mut it)
+    v
+}
+
+priv fn take_i32(mut it: Iter) -> i32 needs { TrayC } {
+    let v = cur_i32(mut it)
+    let _ = advance(mut it)
+    v
+}
+
+priv fn take_u32(mut it: Iter) -> u32 needs { TrayC } {
+    let v = cur_u32(mut it)
+    let _ = advance(mut it)
+    v
+}
+
+priv fn take_bool(mut it: Iter) -> bool needs { TrayC } {
+    let v = cur_bool(mut it)
+    let _ = advance(mut it)
+    v
+}
+
+
+// ---------- SNI property parsing ----------
+
+priv fn props_default() -> Props {
+    Props {
+        id: "",
+        title: "",
+        status: "Active",
+        normal_icon_name: "",
+        attention_icon_name: "",
+        icon_theme_path: "",
+        menu_path: "",
+        only_menu: false,
+        tooltip_title: "",
+        tooltip_desc: "",
+        normal_pixmap: .None,
+        attention_pixmap: .None,
+    }
+}
+
+priv fn argb_to_image(raw: [u8], w: u32, h: u32) -> Image {
+    let count = w.to_u64() * h.to_u64()
+    let pixels: Vec<u8> = Vec.with_capacity(count * 4)
+    for i in 0..count {
+        let at = i * 4
+        if at + 3 < raw.len() {
+            let a = raw[at]
+            let r = raw[at + 1]
+            let g = raw[at + 2]
+            let b = raw[at + 3]
+            pixels.push(r)
+            pixels.push(g)
+            pixels.push(b)
+            pixels.push(a)
+        } else {
+            pixels.push(0)
+            pixels.push(0)
+            pixels.push(0)
+            pixels.push(0)
+        }
+    }
+    Image { width: w, height: h, pixels }
+}
+
+priv const MAX_PIXMAP_DIM: i32 = 4096
+
+priv fn pixmap_size_ok(w: i32, h: i32) -> bool {
+    w > 0 && h > 0 && w <= MAX_PIXMAP_DIM && h <= MAX_PIXMAP_DIM
+}
+
+priv fn pixmap_need_bytes(w: i32, h: i32) -> u64 {
+    w.to_u64() * h.to_u64() * 4u64
+}
+
+priv fn parse_byte_array(mut arr: Iter, expected: u64) -> Option<Vec<u8>> needs { TrayC } {
+    if cur_type(mut arr) != T_ARRAY { return .None }
+    if TrayC.dbus_message_iter_get_element_type(mut arr) != T_BYTE { return .None }
+    let elem = iter_zero()
+    TrayC.dbus_message_iter_recurse(mut arr, mut elem)
+    if cur_type(mut elem) != T_BYTE { return .None }
+    let p: u64 = 0
+    let n: i32 = 0
+    TrayC.dbus_message_iter_get_fixed_array_bytes(mut elem, mut p, mut n)
+    if n <= 0 || p == 0 { return .None }
+    let count = n.to_u64()
+    if count != expected { return .None }
+    let buf = std.bytes.Bytes.zeroed(count)
+    let _ = TrayC.memcpy_bytes(mut buf.slice_mut(0, count), p, count)
+    .Some(buf.into_vec())
+}
+
+priv fn parse_pixmap_array(mut container: Iter) -> Option<Image> needs { TrayC } {
+    if cur_type(mut container) != T_ARRAY { return .None }
+    let arr = iter_zero()
+    TrayC.dbus_message_iter_recurse(mut container, mut arr)
+    let found: bool = false
+    let best_diff: i32 = 1000000
+    let best: Option<Image> = .None
+    while cur_type(mut arr) == T_STRUCT {
+        let st = iter_zero()
+        TrayC.dbus_message_iter_recurse(mut arr, mut st)
+        let w = take_i32(mut st)
+        let h = take_i32(mut st)
+        if pixmap_size_ok(w, h) {
+            let need = pixmap_need_bytes(w, h)
+            if parse_byte_array(mut st, need) is .Some(bytes) {
+                let m = if w > h { w } else { h }
+                let diff = if m >= 24 { m - 24 } else { 24 - m }
+                if !found || diff < best_diff {
+                    best = .Some(argb_to_image(bytes.view_of(), w.to_u32(), h.to_u32()))
+                    best_diff = diff
+                    found = true
+                }
+            }
+        }
+        let _ = advance(mut arr)
+    }
+    best
+}
+
+priv fn parse_tooltip(mut st: Iter, mut p: Props) needs { TrayC } {
+    if cur_type(mut st) == T_STRING { let _ = cur_str(mut st) }
+    if !advance(mut st) { return }
+    if !advance(mut st) { return }
+    if cur_type(mut st) == T_STRING { p.tooltip_title = cur_str(mut st) }
+    if !advance(mut st) { return }
+    if cur_type(mut st) == T_STRING { p.tooltip_desc = cur_str(mut st) }
+}
+
+priv fn apply_sni_prop(mut p: Props, key: str, mut val: Iter) needs { TrayC } {
+    let kind = cur_type(mut val)
+    if key == "Id" && kind == T_STRING {
+        p.id = cur_str(mut val)
+    } else if key == "Title" && kind == T_STRING {
+        p.title = cur_str(mut val)
+    } else if key == "Status" && kind == T_STRING {
+        p.status = cur_str(mut val)
+    } else if key == "IconName" && kind == T_STRING {
+        p.normal_icon_name = cur_str(mut val)
+    } else if key == "AttentionIconName" && kind == T_STRING {
+        p.attention_icon_name = cur_str(mut val)
+    } else if key == "IconThemePath" && kind == T_STRING {
+        p.icon_theme_path = cur_str(mut val)
+    } else if key == "Menu" && kind == T_OBJECT_PATH {
+        p.menu_path = cur_str(mut val)
+    } else if key == "ItemIsMenu" && kind == T_BOOLEAN {
+        p.only_menu = cur_bool(mut val)
+    } else if key == "IconPixmap" && kind == T_ARRAY {
+        p.normal_pixmap = parse_pixmap_array(mut val)
+    } else if key == "AttentionIconPixmap" && kind == T_ARRAY {
+        p.attention_pixmap = parse_pixmap_array(mut val)
+    } else if key == "ToolTip" && kind == T_STRUCT {
+        let st = iter_zero()
+        TrayC.dbus_message_iter_recurse(mut val, mut st)
+        parse_tooltip(mut st, mut p)
+    }
+}
+
+priv fn parse_sni_props(mut arr: Iter, mut p: Props) needs { TrayC } {
+    if cur_type(mut arr) != T_ARRAY { return }
+    let entries = iter_zero()
+    TrayC.dbus_message_iter_recurse(mut arr, mut entries)
+    while cur_type(mut entries) == T_DICT_ENTRY {
+        let entry = iter_zero()
+        TrayC.dbus_message_iter_recurse(mut entries, mut entry)
+        if cur_type(mut entry) == T_STRING {
+            let key = take_str(mut entry)
+            if cur_type(mut entry) == T_VARIANT {
+                let val = iter_zero()
+                TrayC.dbus_message_iter_recurse(mut entry, mut val)
+                apply_sni_prop(mut p, key, mut val)
+            }
+        }
+        if !advance(mut entries) { break }
+    }
+}
+
+priv fn parse_props_reply(reply: u64) -> Option<Props> needs { TrayC } {
+    if reply == 0 { return .None }
+    if TrayC.dbus_message_get_type(reply) != MSG_METHOD_RETURN { return .None }
+    let root = iter_zero()
+    if TrayC.dbus_message_iter_init(reply, mut root) == 0 { return .None }
+    if cur_type(mut root) != T_ARRAY { return .None }
+    let p = props_default()
+    parse_sni_props(mut root, mut p)
+    .Some(p)
+}
+
+priv fn build_getall_call(service: str, path: str) -> u64 needs { TrayC } {
+    if service.is_empty() || path.is_empty() { return 0 }
+    let msg = new_call(service, path, PROPS_IFACE, "GetAll")
+    if msg == 0 { return 0 }
+    let it = iter_zero()
+    TrayC.dbus_message_iter_init_append(msg, mut it)
+    add_str(mut it, T_STRING, ITEM_IFACE)
+    msg
+}
+
+// ---------- Icon theme lookup and decoding ----------
+
+priv fn path_exists(p: str) -> bool needs { std.sys.Fs } {
+    let r = try std.sys.Fs.lstat(p)
+    match r {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn icon_sizes() -> Vec<str> {
+    let v: Vec<str> = []
+    v.push("24x24")
+    v.push("22x22")
+    v.push("32x32")
+    v.push("22x22@2")
+    v.push("24x24@2")
+    v.push("32x32@2")
+    v.push("16x16")
+    v.push("48x48")
+    v.push("scalable")
+    v.push("symbolic")
+    v
+}
+
+priv fn icon_subdirs() -> Vec<str> {
+    let v: Vec<str> = []
+    v.push("apps")
+    v.push("actions")
+    v.push("status")
+    v.push("devices")
+    v.push("places")
+    v.push("notifications")
+    v
+}
+
+priv fn icon_themes() -> Vec<str> {
+    let v: Vec<str> = []
+    v.push("hicolor")
+    v.push("Adwaita")
+    v.push("breeze")
+    v.push("breeze-dark")
+    v.push("Papirus")
+    v.push("Papirus-Dark")
+    v.push("Arc")
+    v.push("Qogir")
+    v.push("gnome")
+    v
+}
+
+priv fn try_icon_names(dir: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let direct = std.path.join(dir, name)
+    if path_exists(direct) { return .Some(direct) }
+    let png = std.path.join(dir, "${name}.png")
+    if path_exists(png) { return .Some(png) }
+    let svg = std.path.join(dir, "${name}.svg")
+    if path_exists(svg) { return .Some(svg) }
+    let xpm = std.path.join(dir, "${name}.xpm")
+    if path_exists(xpm) { return .Some(xpm) }
+    .None
+}
+
+priv fn try_icon_in_base(base: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    if !path_exists(base) { return .None }
+    let direct = try_icon_names(base, name)
+    if direct is .Some(p) { return .Some(p) }
+    let sizes = icon_sizes()
+    let subs = icon_subdirs()
+    for i in 0..sizes.len() {
+        let sz = sizes.get_cloned(i) ?? "24x24"
+        let size_dir = std.path.join(base, sz)
+        if !path_exists(size_dir) { continue }
+        let found_plain = try_icon_names(size_dir, name)
+        if found_plain is .Some(p) { return .Some(p) }
+        for j in 0..subs.len() {
+            let sub = subs.get_cloned(j) ?? "apps"
+            let sub_dir = std.path.join(size_dir, sub)
+            if !path_exists(sub_dir) { continue }
+            let found = try_icon_names(sub_dir, name)
+            if found is .Some(p) { return .Some(p) }
+        }
+    }
+    .None
+}
+
+priv fn try_icon_in_theme_root(root: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    if !path_exists(root) { return .None }
+    let direct = try_icon_names(root, name)
+    if direct is .Some(p) { return .Some(p) }
+    let themes = icon_themes()
+    for i in 0..themes.len() {
+        let theme = themes.get_cloned(i) ?? "hicolor"
+        let theme_dir = std.path.join(root, theme)
+        if !path_exists(theme_dir) { continue }
+        let found = try_icon_in_base(theme_dir, name)
+        if found is .Some(p) { return .Some(p) }
+    }
+    .None
+}
+
+priv fn resolve_icon_file(name: str, theme_path: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if name.is_empty() { return .None }
+    if name.starts_with("/") && path_exists(name) { return .Some(name.clone()) }
+    if !theme_path.is_empty() {
+        let parts = std.path.split_paths(theme_path)
+        for i in 0..parts.len() {
+            let base = parts.get_cloned(i) ?? ""
+            if base.is_empty() { continue }
+            let found = try_icon_in_theme_root(base, name)
+            if found is .Some(p) { return .Some(p) }
+        }
+    }
+    let home = std.sys.home_dir() ?? ""
+    let data_home = std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? if !home.is_empty() { "${home}/.local/share" } else { "" }
+    let data_dirs_raw = std.sys.Env.var_non_empty("XDG_DATA_DIRS") ?? "/usr/local/share:/usr/share"
+    let roots: Vec<str> = []
+    if !data_home.is_empty() { roots.push(std.path.join(data_home, "icons")) }
+    if !home.is_empty() { roots.push(std.path.join(home, ".icons")) }
+    let data_dirs = std.path.split_paths(data_dirs_raw)
+    for i in 0..data_dirs.len() {
+        let d = data_dirs.get_cloned(i) ?? ""
+        if !d.is_empty() { roots.push(std.path.join(d, "icons")) }
+    }
+    if !roots.contains("/usr/local/share/icons") { roots.push("/usr/local/share/icons") }
+    if !roots.contains("/usr/share/icons") { roots.push("/usr/share/icons") }
+    for i in 0..roots.len() {
+        let root = roots.get_cloned(i) ?? ""
+        let found = try_icon_in_theme_root(root, name)
+        if found is .Some(p) { return .Some(p) }
+    }
+    let pixmaps = "/usr/share/pixmaps"
+    if path_exists(pixmaps) {
+        let direct = try_icon_names(pixmaps, name)
+        if direct is .Some(p) { return .Some(p) }
+    }
+    .None
+}
+
+priv fn load_icon_file(path: str) -> Option<Image> needs { TrayC } {
+    let b = nul_bytes(path)
+    let pb = TrayC.gdk_pixbuf_new_from_file_at_scale(b.view_of(), 24, 24, 1, 0)
+    if pb == 0 { return .None }
+    let w = TrayC.gdk_pixbuf_get_width(pb)
+    let h = TrayC.gdk_pixbuf_get_height(pb)
+    let stride = TrayC.gdk_pixbuf_get_rowstride(pb)
+    let ch = TrayC.gdk_pixbuf_get_n_channels(pb)
+    let pix_ptr = TrayC.gdk_pixbuf_get_pixels(pb)
+    if w <= 0 || h <= 0 || ch <= 0 || stride <= 0 || pix_ptr == 0 {
+        TrayC.g_object_unref(pb)
+        return .None
+    }
+    let total = stride.to_u64() * h.to_u64()
+    let raw = std.bytes.Bytes.zeroed(total)
+    let _ = TrayC.memcpy_bytes(mut raw.slice_mut(0, total), pix_ptr, total)
+    let rv = raw.view_of()
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let st = stride.to_u64()
+    let cu = ch.to_u64()
+    let pixels: Vec<u8> = Vec.with_capacity(wu * hu * 4)
+    for y in 0..hu {
+        for x in 0..wu {
+            let at = y * st + x * cu
+            let r = if cu >= 3 && at + 2 < rv.len() { rv[at] } else { 0 }
+            let g = if cu >= 2 && at + 1 < rv.len() { rv[at + 1] } else { 0 }
+            let bch = if cu >= 3 && at + 2 < rv.len() { rv[at + 2] } else { 0 }
+            let a = if cu >= 4 && at + 3 < rv.len() { rv[at + 3] } else { 255 }
+            pixels.push(r)
+            pixels.push(g)
+            pixels.push(bch)
+            pixels.push(a)
+        }
+    }
+    TrayC.g_object_unref(pb)
+    .Some(Image { width: w.to_u32(), height: h.to_u32(), pixels })
+}
+
+
+// ---------- Tray items ----------
+
+priv fn status_from_str(s: str) -> TrayStatus {
+    if s == "Passive" { return .Passive }
+    if s == "NeedsAttention" { return .NeedsAttention }
+    .Active
+}
+
+priv fn clone_image(img: Image) -> Image {
+    let pixels: Vec<u8> = Vec.with_capacity(img.pixels.len())
+    for i in 0..img.pixels.len() {
+        pixels.push(img.pixels[i])
+    }
+    Image { width: img.width, height: img.height, pixels }
+}
+
+priv fn update_item_icon_at(mut item: TrayItem, now_ns: u64) needs { TrayC, std.sys.Env, std.sys.Fs } {
+    let attention = item.status == .NeedsAttention
+    if attention {
+        if item.attention_pixmap is .Some(pix) {
+            item.icon = .Some(clone_image(pix))
+            item.icon_name = item.attention_icon_name.clone()
+            item.loaded_key = ""
+            item.loaded_ok = false
+            item.icon_retry_ns = 0
+            return
+        }
+        if item.attention_icon_name.is_empty() {
+            if item.normal_pixmap is .Some(pix) {
+                item.icon = .Some(clone_image(pix))
+                item.icon_name = item.normal_icon_name.clone()
+                item.loaded_key = ""
+                item.loaded_ok = false
+                item.icon_retry_ns = 0
+                return
+            }
+        }
+    } else if item.normal_pixmap is .Some(pix) {
+        item.icon = .Some(clone_image(pix))
+        item.icon_name = item.normal_icon_name.clone()
+        item.loaded_key = ""
+        item.loaded_ok = false
+        item.icon_retry_ns = 0
+        return
+    }
+    let name = if attention && !item.attention_icon_name.is_empty() {
+        item.attention_icon_name.clone()
+    } else {
+        item.normal_icon_name.clone()
+    }
+    item.icon_name = name.clone()
+    if name.is_empty() {
+        item.icon = .None
+        item.loaded_key = ""
+        item.loaded_ok = false
+        item.icon_retry_ns = 0
+        return
+    }
+    let key = "${name}|${item.icon_theme_path}"
+    if item.loaded_key == key {
+        if item.loaded_ok { return }
+        if now_ns < item.icon_retry_ns { return }
+    }
+    item.loaded_key = key
+    item.loaded_ok = false
+    let found = resolve_icon_file(name, item.icon_theme_path)
+    let loaded = false
+    if found is .Some(path) {
+        item.icon = load_icon_file(path)
+        if item.icon.is_some() { loaded = true }
+    } else {
+        item.icon = .None
+    }
+    if loaded {
+        item.loaded_ok = true
+        item.icon_retry_ns = 0
+    } else {
+        item.icon = .None
+        item.icon_retry_ns = now_ns + ICON_MISS_BACKOFF_NS
+    }
+}
+
+priv fn update_item_icon(mut item: TrayItem) needs { TrayC, std.sys.Env, std.sys.Fs } {
+    update_item_icon_at(mut item, std.perf.now_ns())
+}
+
+priv fn apply_item_props(mut item: TrayItem, move p: Props) needs { TrayC, std.sys.Env, std.sys.Fs } {
+    let id = p.id
+    let title = p.title
+    let tooltip_title = p.tooltip_title
+    let tooltip_desc = p.tooltip_desc
+    let status_s = p.status
+    let normal_name = p.normal_icon_name
+    let attention_name = p.attention_icon_name
+    let theme_path = p.icon_theme_path
+    let raw_menu_path = p.menu_path
+    let menu_path = if dbus_valid_path(raw_menu_path) { raw_menu_path } else { "" }
+    let only_menu = p.only_menu
+    item.id = id
+    item.title = title
+    item.tooltip_desc = tooltip_desc
+    if !tooltip_title.is_empty() {
+        item.tooltip_title = tooltip_title
+    } else if !item.title.is_empty() {
+        item.tooltip_title = item.title.clone()
+    } else if !item.id.is_empty() {
+        item.tooltip_title = item.id.clone()
+    } else {
+        item.tooltip_title = ""
+    }
+    item.status = status_from_str(status_s)
+    item.normal_icon_name = normal_name
+    item.attention_icon_name = attention_name
+    item.icon_theme_path = theme_path
+    item.menu_path = menu_path
+    item.only_menu = only_menu
+    item.has_menu = !item.menu_path.is_empty() && item.menu_path != "/" && item.menu_path != "/NO_DBUSMENU"
+    item.normal_pixmap = p.normal_pixmap
+    item.attention_pixmap = p.attention_pixmap
+    item.dirty = false
+    update_item_icon(mut item)
+}
+
+priv fn item_index_by_registration(t: TrayState, reg: str) -> Option<u64> {
+    for i in 0..t.items.len() {
+        if t.items.get_view(i) is .Some(it) {
+            if it.registration == reg { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn item_index_by_signal(t: TrayState, sender: str, path: str) -> Option<u64> {
+    for i in 0..t.items.len() {
+        if t.items.get_view(i) is .Some(it) {
+            let same_bus = (!it.owner_unique.is_empty() && it.owner_unique == sender) || it.service == sender
+            if same_bus {
+                if path.is_empty() || it.path == path { return .Some(i) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn mark_item_dirty(mut t: TrayState, idx: u64) {
+    let sl = t.items.slice_mut(idx, idx + 1)
+    sl[0].dirty = true
+}
+
+priv fn invalidate_item_icon(mut t: TrayState, idx: u64) {
+    let sl = t.items.slice_mut(idx, idx + 1)
+    sl[0].loaded_key = ""
+    sl[0].loaded_ok = false
+    sl[0].icon_retry_ns = 0
+}
+
+priv fn get_name_owner(conn: u64, name: str) -> str needs { TrayC } {
+    if conn == 0 || name.is_empty() { return "" }
+    let msg = new_call(DBUS_IFACE, "/org/freedesktop/DBus", DBUS_IFACE, "GetNameOwner")
+    if msg == 0 { return "" }
+    let it = iter_zero()
+    TrayC.dbus_message_iter_init_append(msg, mut it)
+    add_str(mut it, T_STRING, name)
+    let reply = send_call_sync(conn, msg, 200)
+    if reply == 0 { return "" }
+    let owner = if TrayC.dbus_message_get_type(reply) == MSG_METHOD_RETURN {
+        let root = iter_zero()
+        if TrayC.dbus_message_iter_init(reply, mut root) != 0 && cur_type(mut root) == T_STRING {
+            cur_str(mut root)
+        } else { "" }
+    } else { "" }
+    TrayC.dbus_message_unref(reply)
+    owner
+}
+
+priv fn request_item_props(mut t: TrayState, idx: u64) needs { TrayC } {
+    if t.conn == 0 { return }
+    let found = false
+    let svc: str = ""
+    let pth: str = ""
+    let reg: str = ""
+    if t.items.get_view(idx) is .Some(it) {
+        if !it.fetching && !it.service.is_empty() && !it.path.is_empty() {
+            found = true
+            svc = it.service.clone()
+            pth = it.path.clone()
+            reg = it.registration.clone()
+        }
+    }
+    if !found { return }
+    let msg = build_getall_call(svc, pth)
+    if msg == 0 { return }
+    let serial = send_async_serial(t.conn, msg)
+    if serial != 0 {
+        let sl = t.items.slice_mut(idx, idx + 1)
+        sl[0].fetching = true
+        sl[0].dirty = false
+        t.pending_calls.push(PendingProps {
+            serial,
+            deadline_ns: std.perf.now_ns() + 2_000_000_000u64,
+            registration: reg,
+            service: svc,
+            path: pth,
+        })
+    }
+}
+
+priv fn register_item(mut t: TrayState, service: str, path: str, registration: str, sender: str) -> bool needs { TrayC } {
+    if t.conn == 0 { return false }
+    if !dbus_valid_bus_name(service) || !dbus_valid_path(path) { return false }
+    if item_index_by_registration(t, registration) is .Some(idx) {
+        mark_item_dirty(mut t, idx)
+        return false
+    }
+    let owner = if service.starts_with(":") {
+        service.clone()
+    } else {
+        let got = get_name_owner(t.conn, service)
+        if !got.is_empty() { got } else if sender.starts_with(":") { sender.clone() } else { "" }
+    }
+    let item = TrayItem {
+        id: "",
+        title: "",
+        tooltip_title: "",
+        icon_name: "",
+        icon: .None,
+        status: .Passive,
+        only_menu: false,
+        has_menu: false,
+        service: service.clone(),
+        path: path.clone(),
+        registration: registration.clone(),
+        owner_unique: owner,
+        icon_theme_path: "",
+        normal_icon_name: "",
+        attention_icon_name: "",
+        normal_pixmap: .None,
+        attention_pixmap: .None,
+        menu_path: "",
+        tooltip_desc: "",
+        loaded_key: "",
+        loaded_ok: false,
+        icon_retry_ns: 0,
+        dirty: true,
+        fetching: false,
+    }
+    t.items.push(item)
+    let idx = if t.items.len() > 0 { t.items.len() - 1 } else { 0 }
+    request_item_props(mut t, idx)
+    true
+}
+
+priv fn close_menu(mut t: TrayState) {
+    t.menu_open = false
+    t.menu_parent = 0
+    t.menu_sel = 0
+    t.menu_dirty = false
+    t.menu_service = ""
+    t.menu_path = ""
+    t.menu_entries.clear()
+    t.menu_stack.clear()
+}
+
+pub fn tray.close_menu(mut t: TrayState) {
+    close_menu(mut t)
+}
+
+priv fn remove_item_at(mut t: TrayState, idx: u64) -> bool {
+    let svc = if t.items.get_view(idx) is .Some(it) { it.service.clone() } else { "" }
+    let r = try t.items.remove(idx)
+    let removed = match r {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    if removed && t.menu_open && t.menu_service == svc {
+        close_menu(mut t)
+    }
+    removed
+}
+
+priv fn remove_item_by_registration(mut t: TrayState, reg: str) -> bool {
+    if item_index_by_registration(t, reg) is .Some(idx) {
+        return remove_item_at(mut t, idx)
+    }
+    false
+}
+
+priv fn watcher_reg_signal(conn: u64, member: str, reg: str) needs { TrayC } {
+    let msg = new_signal_msg(WATCHER_PATH, WATCHER_IFACE, member)
+    if msg == 0 { return }
+    let it = iter_zero()
+    TrayC.dbus_message_iter_init_append(msg, mut it)
+    add_str(mut it, T_STRING, reg)
+    let _ = send_now(conn, msg)
+    TrayC.dbus_message_unref(msg)
+}
+
+priv fn watcher_host_signal(conn: u64) needs { TrayC } {
+    let msg = new_signal_msg(WATCHER_PATH, WATCHER_IFACE, "StatusNotifierHostRegistered")
+    if msg == 0 { return }
+    let _ = send_now(conn, msg)
+    TrayC.dbus_message_unref(msg)
+}
+
+priv fn remove_items_for_owner(mut t: TrayState, name: str) needs { TrayC } {
+    if name.is_empty() { return }
+    let i = t.items.len()
+    while i > 0 {
+        i -= 1
+        let matched = if t.items.get_view(i) is .Some(it) {
+            it.service == name || it.owner_unique == name
+        } else { false }
+        if matched {
+            let reg = if t.items.get_view(i) is .Some(it) { it.registration.clone() } else { "" }
+            let _ = remove_item_at(mut t, i)
+            if t.watcher_owned && !reg.is_empty() {
+                watcher_reg_signal(t.conn, "StatusNotifierItemUnregistered", reg)
+            }
+        }
+    }
+}
+
+// ---------- Watcher and host connection ----------
+
+priv fn find_slash(s: str) -> Option<u64> {
+    let r = try s.find("/")
+    match r {
+        .Ok(i) => .Some(i),
+        .Err(_) => .None,
+    }
+}
+
+priv fn parse_registration(raw: str, sender: str) -> Option<ItemRef> needs { TrayC } {
+    if raw.is_empty() || has_nul(raw) || has_nul(sender) { return .None }
+    if raw.starts_with("/") {
+        if !dbus_valid_bus_name(sender) || !dbus_valid_path(raw) { return .None }
+        return .Some(ItemRef {
+            service: sender.clone(),
+            path: raw.clone(),
+            registration: "${sender}${raw}",
+        })
+    }
+    if find_slash(raw) is .Some(i) {
+        let svc = raw[0..i]
+        let pth = raw[i..raw.len()]
+        if !dbus_valid_bus_name(svc) || !dbus_valid_path(pth) { return .None }
+        return .Some(ItemRef {
+            service: svc.clone(),
+            path: pth.clone(),
+            registration: "${svc}${pth}",
+        })
+    }
+    if !dbus_valid_bus_name(raw) { return .None }
+    .Some(ItemRef {
+        service: raw.clone(),
+        path: ITEM_PATH.clone(),
+        registration: "${raw}${ITEM_PATH}",
+    })
+}
+
+priv fn queue_pending(mut t: TrayState, service: str, path: str, registration: str, owner_hint: str) {
+    t.pending.push(PendingItem {
+        service: service.clone(),
+        path: path.clone(),
+        registration: registration.clone(),
+        owner_hint: owner_hint.clone(),
+    })
+}
+
+priv fn process_pending_items(mut t: TrayState) needs { TrayC } {
+    let i: u64 = 0
+    while i < t.pending.len() {
+        let svc = if t.pending.get_view(i) is .Some(p) { p.service.clone() } else { "" }
+        let pth = if t.pending.get_view(i) is .Some(p) { p.path.clone() } else { "" }
+        let reg = if t.pending.get_view(i) is .Some(p) { p.registration.clone() } else { "" }
+        let hint = if t.pending.get_view(i) is .Some(p) { p.owner_hint.clone() } else { "" }
+        let added = register_item(mut t, svc, pth, reg, hint)
+        if added && t.watcher_owned && i < t.pending.len() {
+            if t.pending.get_view(i) is .Some(p) {
+                watcher_reg_signal(t.conn, "StatusNotifierItemRegistered", p.registration)
+            }
+        }
+        i += 1
+    }
+    t.pending.clear()
+}
+
+priv fn read_message_arg_str(msg: u64) -> Option<str> needs { TrayC } {
+    let root = iter_zero()
+    if TrayC.dbus_message_iter_init(msg, mut root) == 0 { return .None }
+    let kind = cur_type(mut root)
+    if kind == T_STRING || kind == T_OBJECT_PATH {
+        return .Some(cur_str(mut root))
+    }
+    .None
+}
+
+priv fn read_two_args_str(msg: u64) -> Option<(str, str)> needs { TrayC } {
+    let root = iter_zero()
+    if TrayC.dbus_message_iter_init(msg, mut root) == 0 { return .None }
+    if cur_type(mut root) != T_STRING { return .None }
+    let a = cur_str(mut root)
+    if !advance(mut root) { return .None }
+    if cur_type(mut root) != T_STRING { return .None }
+    let b = cur_str(mut root)
+    .Some((a, b))
+}
+
+priv fn read_three_args_str(msg: u64) -> Option<(str, str, str)> needs { TrayC } {
+    let root = iter_zero()
+    if TrayC.dbus_message_iter_init(msg, mut root) == 0 { return .None }
+    if cur_type(mut root) != T_STRING { return .None }
+    let a = cur_str(mut root)
+    if !advance(mut root) || cur_type(mut root) != T_STRING { return .None }
+    let b = cur_str(mut root)
+    if !advance(mut root) || cur_type(mut root) != T_STRING { return .None }
+    let c = cur_str(mut root)
+    .Some((a, b, c))
+}
+
+priv fn collect_string_array(mut arr: Iter) -> Vec<str> needs { TrayC } {
+    let out: Vec<str> = []
+    if cur_type(mut arr) != T_STRING { return out }
+    while cur_type(mut arr) == T_STRING {
+        out.push(cur_str(mut arr))
+        if !advance(mut arr) { break }
+    }
+    out
+}
+
+priv fn fetch_registered_items(conn: u64) -> Vec<str> needs { TrayC } {
+    let empty: Vec<str> = []
+    let msg = new_call(WATCHER_NAME, WATCHER_PATH, PROPS_IFACE, "Get")
+    if msg == 0 { return empty }
+    let it = iter_zero()
+    TrayC.dbus_message_iter_init_append(msg, mut it)
+    add_str(mut it, T_STRING, WATCHER_IFACE)
+    add_str(mut it, T_STRING, "RegisteredStatusNotifierItems")
+    let reply = send_call_sync(conn, msg, 500)
+    if reply == 0 { return empty }
+    let out: Vec<str> = []
+    if TrayC.dbus_message_get_type(reply) == MSG_METHOD_RETURN {
+        let root = iter_zero()
+        if TrayC.dbus_message_iter_init(reply, mut root) != 0 && cur_type(mut root) == T_VARIANT {
+            let val = iter_zero()
+            TrayC.dbus_message_iter_recurse(mut root, mut val)
+            if cur_type(mut val) == T_ARRAY {
+                let arr = iter_zero()
+                TrayC.dbus_message_iter_recurse(mut val, mut arr)
+                let vals = collect_string_array(mut arr)
+                for i in 0..vals.len() {
+                    if vals.get_cloned(i) is .Some(v) { out.push(v) }
+                }
+            }
+        }
+    }
+    TrayC.dbus_message_unref(reply)
+    out
+}
+
+priv fn call_register_host(conn: u64, host_name: str) needs { TrayC } {
+    if conn == 0 || host_name.is_empty() { return }
+    let msg = new_call(WATCHER_NAME, WATCHER_PATH, WATCHER_IFACE, "RegisterStatusNotifierHost")
+    if msg == 0 { return }
+    let it = iter_zero()
+    TrayC.dbus_message_iter_init_append(msg, mut it)
+    add_str(mut it, T_STRING, host_name)
+    let reply = send_call_sync(conn, msg, 500)
+    if reply != 0 { TrayC.dbus_message_unref(reply) }
+}
+
+priv fn attach_external_watcher(mut t: TrayState) needs { TrayC } {
+    if t.conn == 0 { return }
+    if !t.host_name.is_empty() {
+        call_register_host(t.conn, t.host_name)
+    }
+    let regs = fetch_registered_items(t.conn)
+    for i in 0..regs.len() {
+        if regs.get_cloned(i) is .Some(reg) {
+            if parse_registration(reg, "") is .Some(ref) {
+                queue_pending(mut t, ref.service, ref.path, ref.registration, "")
+            }
+        }
+    }
+}
+
+priv fn acquire_watcher_local(mut t: TrayState) -> bool needs { TrayC } {
+    if t.conn == 0 || !dbus_valid_bus_name(WATCHER_NAME) { return false }
+    let name_b = nul_bytes(WATCHER_NAME)
+    let err = err_zero()
+    let r = TrayC.dbus_bus_request_name(t.conn, name_b.view_of(), NAME_DO_NOT_QUEUE, mut err)
+    if err.name != 0 { TrayC.dbus_error_free(mut err) }
+    if r == NAME_REPLY_PRIMARY || r == NAME_REPLY_ALREADY {
+        t.watcher_owned = true
+        t.watcher_has_host = true
+        watcher_host_signal(t.conn)
+        return true
+    }
+    false
+}
+
+priv fn connect_bus(mut t: TrayState) needs { TrayC } {
+    let err = err_zero()
+    let conn = TrayC.dbus_bus_get_private(BUS_SESSION, mut err)
+    if err.name != 0 { TrayC.dbus_error_free(mut err) }
+    if conn == 0 { return }
+    TrayC.dbus_connection_set_exit_on_disconnect(conn, 0)
+    t.conn = conn
+    let uptr = TrayC.dbus_bus_get_unique_name(conn)
+    t.unique_name = if uptr != 0 { copy_cstr(uptr) } else { "" }
+    let _ = add_cstr_match(conn, "type='signal',interface='org.kde.StatusNotifierWatcher'")
+    let _ = add_cstr_match(conn, "type='signal',interface='org.kde.StatusNotifierItem'")
+    let _ = add_cstr_match(conn, "type='signal',interface='com.canonical.dbusmenu'")
+    let _ = add_cstr_match(conn, "type='signal',interface='org.freedesktop.DBus',member='NameOwnerChanged'")
+
+    let pid = TrayC.getpid()
+    let stamp = std.perf.now_ns()
+    t.host_name = "org.kde.StatusNotifierHost-${pid}-${stamp}"
+    if dbus_valid_bus_name(t.host_name) {
+        let host_b = nul_bytes(t.host_name)
+        let herr = err_zero()
+        let hr = TrayC.dbus_bus_request_name(conn, host_b.view_of(), NAME_DO_NOT_QUEUE, mut herr)
+        if herr.name != 0 { TrayC.dbus_error_free(mut herr) }
+        t.host_owned = hr == NAME_REPLY_PRIMARY || hr == NAME_REPLY_ALREADY
+    }
+
+    let owned = false
+    if dbus_valid_bus_name(WATCHER_NAME) {
+        let wname = nul_bytes(WATCHER_NAME)
+        let werr = err_zero()
+        let wr = TrayC.dbus_bus_request_name(conn, wname.view_of(), NAME_DO_NOT_QUEUE, mut werr)
+        if werr.name != 0 { TrayC.dbus_error_free(mut werr) }
+        owned = wr == NAME_REPLY_PRIMARY || wr == NAME_REPLY_ALREADY
+    }
+    t.watcher_owned = owned
+    if owned {
+        t.watcher_has_host = true
+        watcher_host_signal(conn)
+    } else {
+        attach_external_watcher(mut t)
+    }
+}
+
+priv fn clear_pending_calls(mut t: TrayState) {
+    t.pending_calls.clear()
+}
+
+priv fn disconnect_conn(mut t: TrayState) needs { TrayC } {
+    clear_pending_calls(mut t)
+    if t.conn != 0 {
+        let conn = t.conn
+        t.conn = 0
+        TrayC.dbus_connection_close(conn)
+        TrayC.dbus_connection_unref(conn)
+    }
+    t.unique_name = ""
+    t.watcher_owned = false
+    t.watcher_has_host = false
+    t.host_owned = false
+    close_menu(mut t)
+    t.items.clear()
+    t.pending.clear()
+}
+
+// ---------- Incoming messages ----------
+
+priv fn handle_item_signal(mut t: TrayState, sender: str, path: str, member: str) {
+    if member == "NewStatus" || member == "NewTitle" || member == "NewIcon" || member == "NewAttentionIcon" ||
+       member == "NewOverlayIcon" || member == "NewMenu" || member == "NewToolTip" {
+        if item_index_by_signal(t, sender, path) is .Some(idx) {
+            if member == "NewIcon" || member == "NewAttentionIcon" || member == "NewStatus" {
+                invalidate_item_icon(mut t, idx)
+            }
+            mark_item_dirty(mut t, idx)
+        }
+    }
+}
+
+priv fn handle_menu_signal(mut t: TrayState, path: str, member: str) {
+    if member == "LayoutUpdated" || member == "ItemsPropertiesUpdated" {
+        if t.menu_open && t.menu_path == path {
+            t.menu_dirty = true
+        }
+    }
+}
+
+priv fn handle_watcher_signal(mut t: TrayState, sender: str, member: str, msg: u64) needs { TrayC } {
+    if sender == t.unique_name { return }
+    if member == "StatusNotifierItemRegistered" {
+        if read_message_arg_str(msg) is .Some(reg) {
+            if parse_registration(reg, "") is .Some(ref) {
+                queue_pending(mut t, ref.service, ref.path, ref.registration, "")
+            }
+        }
+    } else if member == "StatusNotifierItemUnregistered" {
+        if read_message_arg_str(msg) is .Some(reg) {
+            let _ = remove_item_by_registration(mut t, reg)
+        }
+    }
+}
+
+priv fn handle_watcher_owner_changed(mut t: TrayState, old_owner: str, new_owner: str) needs { TrayC } {
+    if new_owner == t.unique_name {
+        t.watcher_owned = true
+        return
+    }
+    if !new_owner.is_empty() {
+        if t.watcher_owned {
+            t.watcher_owned = false
+            t.watcher_has_host = false
+            attach_external_watcher(mut t)
+        }
+        return
+    }
+    if !old_owner.is_empty() && !t.watcher_owned {
+        let _ = acquire_watcher_local(mut t)
+    }
+}
+
+priv fn handle_name_owner_changed(mut t: TrayState, msg: u64) needs { TrayC } {
+    if read_three_args_str(msg) is .Some(vals) {
+        let name = vals.0
+        let old_owner = vals.1
+        let new_owner = vals.2
+        if name == WATCHER_NAME {
+            handle_watcher_owner_changed(mut t, old_owner, new_owner)
+        } else if new_owner.is_empty() {
+            remove_items_for_owner(mut t, name)
+        }
+    }
+}
+
+priv fn send_property_variant(conn: u64, call: u64, prop: str, t: TrayState) needs { TrayC } {
+    let reply = TrayC.dbus_message_new_method_return(call)
+    if reply == 0 { return }
+    let it = iter_zero()
+    TrayC.dbus_message_iter_init_append(reply, mut it)
+    if prop == "IsStatusNotifierHostRegistered" {
+        let var = open_child(mut it, T_VARIANT, std.ffi.CStr.as_ptr(c"b"))
+        add_bool(mut var, t.watcher_has_host)
+        close_child(mut it, mut var)
+    } else if prop == "ProtocolVersion" {
+        let var = open_child(mut it, T_VARIANT, std.ffi.CStr.as_ptr(c"i"))
+        add_i32(mut var, 0)
+        close_child(mut it, mut var)
+    } else if prop == "RegisteredStatusNotifierItems" {
+        let var = open_child(mut it, T_VARIANT, std.ffi.CStr.as_ptr(c"as"))
+        let arr = open_child(mut var, T_ARRAY, std.ffi.CStr.as_ptr(c"s"))
+        for i in 0..t.items.len() {
+            if t.items.get_view(i) is .Some(item) {
+                add_str(mut arr, T_STRING, item.registration)
+            }
+        }
+        close_child(mut var, mut arr)
+        close_child(mut it, mut var)
+    } else {
+        TrayC.dbus_message_unref(reply)
+        reply_error(conn, call, "org.freedesktop.DBus.Error.UnknownProperty", "No such property")
+        return
+    }
+    let _ = send_now(conn, reply)
+    TrayC.dbus_message_unref(reply)
+}
+
+priv fn send_properties_get_all(conn: u64, call: u64, t: TrayState) needs { TrayC } {
+    let reply = TrayC.dbus_message_new_method_return(call)
+    if reply == 0 { return }
+    let it = iter_zero()
+    TrayC.dbus_message_iter_init_append(reply, mut it)
+    let arr = open_child(mut it, T_ARRAY, std.ffi.CStr.as_ptr(c"{sv}"))
+    let de1 = open_child(mut arr, T_DICT_ENTRY, 0)
+    add_str(mut de1, T_STRING, "IsStatusNotifierHostRegistered")
+    let var1 = open_child(mut de1, T_VARIANT, std.ffi.CStr.as_ptr(c"b"))
+    add_bool(mut var1, t.watcher_has_host)
+    close_child(mut de1, mut var1)
+    close_child(mut arr, mut de1)
+
+    let de2 = open_child(mut arr, T_DICT_ENTRY, 0)
+    add_str(mut de2, T_STRING, "ProtocolVersion")
+    let var2 = open_child(mut de2, T_VARIANT, std.ffi.CStr.as_ptr(c"i"))
+    add_i32(mut var2, 0)
+    close_child(mut de2, mut var2)
+    close_child(mut arr, mut de2)
+
+    let de3 = open_child(mut arr, T_DICT_ENTRY, 0)
+    add_str(mut de3, T_STRING, "RegisteredStatusNotifierItems")
+    let var3 = open_child(mut de3, T_VARIANT, std.ffi.CStr.as_ptr(c"as"))
+    let list = open_child(mut var3, T_ARRAY, std.ffi.CStr.as_ptr(c"s"))
+    for i in 0..t.items.len() {
+        if t.items.get_view(i) is .Some(item) {
+            add_str(mut list, T_STRING, item.registration)
+        }
+    }
+    close_child(mut var3, mut list)
+    close_child(mut de3, mut var3)
+    close_child(mut arr, mut de3)
+
+    close_child(mut it, mut arr)
+    let _ = send_now(conn, reply)
+    TrayC.dbus_message_unref(reply)
+}
+
+priv fn watcher_introspect_xml() -> str {
+    r"<node><interface name='org.kde.StatusNotifierWatcher'><method name='RegisterStatusNotifierItem'><arg type='s' name='service'/></method><method name='RegisterStatusNotifierHost'><arg type='s' name='service'/></method><signal name='StatusNotifierItemRegistered'><arg type='s'/></signal><signal name='StatusNotifierItemUnregistered'><arg type='s'/></signal><signal name='StatusNotifierHostRegistered'/><property name='ProtocolVersion' type='i' access='read'/><property name='RegisteredStatusNotifierItems' type='as' access='read'/><property name='IsStatusNotifierHostRegistered' type='b' access='read'/></interface></node>"
+}
+
+priv fn send_reply_string(conn: u64, call: u64, text: str) needs { TrayC } {
+    let reply = TrayC.dbus_message_new_method_return(call)
+    if reply == 0 { return }
+    let it = iter_zero()
+    TrayC.dbus_message_iter_init_append(reply, mut it)
+    add_str(mut it, T_STRING, text)
+    let _ = send_now(conn, reply)
+    TrayC.dbus_message_unref(reply)
+}
+
+priv fn handle_properties_call(mut t: TrayState, msg: u64, member: str, path: str) needs { TrayC } {
+    let conn = t.conn
+    if path != WATCHER_PATH {
+        reply_error(conn, msg, "org.freedesktop.DBus.Error.UnknownObject", "No such object")
+        return
+    }
+    if member == "Get" {
+        if read_two_args_str(msg) is .Some(args) {
+            let iface = args.0
+            let prop = args.1
+            if iface == WATCHER_IFACE {
+                send_property_variant(conn, msg, prop, t)
+            } else {
+                reply_error(conn, msg, "org.freedesktop.DBus.Error.UnknownInterface", "No such interface")
+            }
+        } else {
+            reply_error(conn, msg, "org.freedesktop.DBus.Error.InvalidArgs", "Expected interface and property")
+        }
+    } else if member == "GetAll" {
+        if read_message_arg_str(msg) is .Some(iface) && iface == WATCHER_IFACE {
+            send_properties_get_all(conn, msg, t)
+        } else {
+            reply_error(conn, msg, "org.freedesktop.DBus.Error.UnknownInterface", "No such interface")
+        }
+    } else if member == "Set" {
+        reply_error(conn, msg, "org.freedesktop.DBus.Error.PropertyReadOnly", "Property is read-only")
+    } else {
+        reply_error(conn, msg, "org.freedesktop.DBus.Error.UnknownMethod", "Unknown method")
+    }
+}
+
+priv fn handle_watcher_method(mut t: TrayState, msg: u64, member: str) needs { TrayC } {
+    let conn = t.conn
+    if member == "RegisterStatusNotifierItem" {
+        if read_message_arg_str(msg) is .Some(raw) {
+            let sender = copy_cstr(TrayC.dbus_message_get_sender(msg))
+            if parse_registration(raw, sender) is .Some(ref) {
+                reply_empty(conn, msg)
+                queue_pending(mut t, ref.service, ref.path, ref.registration, sender)
+                return
+            }
+        }
+        reply_error(conn, msg, "org.freedesktop.DBus.Error.InvalidArgs", "Invalid item service")
+    } else if member == "RegisterStatusNotifierHost" {
+        let host = read_message_arg_str(msg) ?? ""
+        if host.is_empty() {
+            reply_error(conn, msg, "org.freedesktop.DBus.Error.InvalidArgs", "Invalid host")
+        } else {
+            let already = t.watcher_has_host
+            t.watcher_has_host = true
+            reply_empty(conn, msg)
+            if !already { watcher_host_signal(conn) }
+        }
+    } else {
+        reply_error(conn, msg, "org.freedesktop.DBus.Error.UnknownMethod", "Unknown method")
+    }
+}
+
+priv fn handle_method_call(mut t: TrayState, msg: u64) needs { TrayC } {
+    let iface = copy_cstr(TrayC.dbus_message_get_interface(msg))
+    let member = copy_cstr(TrayC.dbus_message_get_member(msg))
+    let path = copy_cstr(TrayC.dbus_message_get_path(msg))
+    if iface == WATCHER_IFACE {
+        handle_watcher_method(mut t, msg, member)
+    } else if iface == PROPS_IFACE {
+        handle_properties_call(mut t, msg, member, path)
+    } else if iface == "org.freedesktop.DBus.Peer" {
+        if member == "Ping" { reply_empty(t.conn, msg) } else {
+            reply_error(t.conn, msg, "org.freedesktop.DBus.Error.UnknownMethod", "Unknown method")
+        }
+    } else if iface == "org.freedesktop.DBus.Introspectable" && member == "Introspect" {
+        send_reply_string(t.conn, msg, watcher_introspect_xml())
+    } else {
+        reply_error(t.conn, msg, "org.freedesktop.DBus.Error.UnknownMethod", "Unknown method")
+    }
+}
+
+priv fn process_message(mut t: TrayState, msg: u64) needs { TrayC, std.sys.Env, std.sys.Fs } {
+    let kind = TrayC.dbus_message_get_type(msg)
+    if kind == MSG_METHOD_CALL {
+        handle_method_call(mut t, msg)
+        return
+    }
+    if kind == MSG_METHOD_RETURN || kind == MSG_ERROR {
+        handle_reply_message(mut t, msg)
+        return
+    }
+    if kind != MSG_SIGNAL { return }
+    let iface = copy_cstr(TrayC.dbus_message_get_interface(msg))
+    let member = copy_cstr(TrayC.dbus_message_get_member(msg))
+    let sender = copy_cstr(TrayC.dbus_message_get_sender(msg))
+    let path = copy_cstr(TrayC.dbus_message_get_path(msg))
+    if iface == ITEM_IFACE {
+        handle_item_signal(mut t, sender, path, member)
+    } else if iface == MENU_IFACE {
+        handle_menu_signal(mut t, path, member)
+    } else if iface == WATCHER_IFACE {
+        handle_watcher_signal(mut t, sender, member, msg)
+    } else if iface == DBUS_IFACE && member == "NameOwnerChanged" {
+        handle_name_owner_changed(mut t, msg)
+    }
+}
+
+priv fn pump_messages(mut t: TrayState) needs { TrayC, std.sys.Env, std.sys.Fs } {
+    let conn = t.conn
+    if conn == 0 { return }
+    let alive = TrayC.dbus_connection_read_write(conn, 0)
+    if alive == 0 {
+        disconnect_conn(mut t)
+        return
+    }
+    let n: u64 = 0
+    while n < 128 {
+        let msg = TrayC.dbus_connection_pop_message(conn)
+        if msg == 0 { break }
+        process_message(mut t, msg)
+        TrayC.dbus_message_unref(msg)
+        if t.conn == 0 { break }
+        n += 1
+    }
+}
+
+
+// ---------- DBusMenu ----------
+
+priv fn clean_label(s: str) -> str {
+    if !s.contains("_") { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b != 95 { out.push_byte(b) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn menu_entry_default(id: i32) -> MenuEntry {
+    MenuEntry {
+        id,
+        label: "",
+        enabled: true,
+        visible: true,
+        separator: false,
+        toggle: 0,
+        checked: false,
+        submenu: false,
+    }
+}
+
+priv fn parse_menu_props(mut arr: Iter, mut e: MenuEntry) needs { TrayC } {
+    if cur_type(mut arr) != T_ARRAY { return }
+    let entries = iter_zero()
+    TrayC.dbus_message_iter_recurse(mut arr, mut entries)
+    while cur_type(mut entries) == T_DICT_ENTRY {
+        let entry = iter_zero()
+        TrayC.dbus_message_iter_recurse(mut entries, mut entry)
+        if cur_type(mut entry) == T_STRING {
+            let key = take_str(mut entry)
+            if cur_type(mut entry) == T_VARIANT {
+                let val = iter_zero()
+                TrayC.dbus_message_iter_recurse(mut entry, mut val)
+                let vt = cur_type(mut val)
+                if key == "label" && vt == T_STRING {
+                    e.label = clean_label(cur_str(mut val))
+                } else if key == "enabled" && vt == T_BOOLEAN {
+                    e.enabled = cur_bool(mut val)
+                } else if key == "visible" && vt == T_BOOLEAN {
+                    e.visible = cur_bool(mut val)
+                } else if key == "type" && vt == T_STRING {
+                    e.separator = cur_str(mut val) == "separator"
+                } else if key == "children-display" && vt == T_STRING {
+                    e.submenu = cur_str(mut val) == "submenu"
+                } else if key == "toggle-type" && vt == T_STRING {
+                    let t = cur_str(mut val)
+                    if t == "checkmark" { e.toggle = 1 } else if t == "radio" { e.toggle = 2 }
+                } else if key == "toggle-state" && vt == T_I32 {
+                    e.checked = cur_i32(mut val) == 1
+                }
+            }
+        }
+        if !advance(mut entries) { break }
+    }
+}
+
+priv fn parse_menu_node(mut node: Iter) -> Option<MenuEntry> needs { TrayC } {
+    if cur_type(mut node) != T_STRUCT { return .None }
+    let fields = iter_zero()
+    TrayC.dbus_message_iter_recurse(mut node, mut fields)
+    if cur_type(mut fields) != T_I32 { return .None }
+    let id = take_i32(mut fields)
+    let e = menu_entry_default(id)
+    if cur_type(mut fields) == T_ARRAY {
+        parse_menu_props(mut fields, mut e)
+    }
+    .Some(e)
+}
+
+priv fn parse_menu_children(mut node: Iter) -> Vec<MenuEntry> needs { TrayC } {
+    let children: Vec<MenuEntry> = []
+    if cur_type(mut node) != T_STRUCT { return children }
+    let fields = iter_zero()
+    TrayC.dbus_message_iter_recurse(mut node, mut fields)
+    if cur_type(mut fields) != T_I32 { return children }
+    let _id = take_i32(mut fields)
+    if cur_type(mut fields) != T_ARRAY { return children }
+    let _ = advance(mut fields)
+    if cur_type(mut fields) != T_ARRAY { return children }
+    let arr = iter_zero()
+    TrayC.dbus_message_iter_recurse(mut fields, mut arr)
+    while cur_type(mut arr) == T_VARIANT {
+        let var = iter_zero()
+        TrayC.dbus_message_iter_recurse(mut arr, mut var)
+        if cur_type(mut var) == T_STRUCT {
+            if parse_menu_node(mut var) is .Some(e) { children.push(e) }
+        }
+        if !advance(mut arr) { break }
+    }
+    children
+}
+
+priv fn parse_menu_reply(reply: u64) -> Option<Vec<MenuEntry>> needs { TrayC } {
+    if reply == 0 { return .None }
+    if TrayC.dbus_message_get_type(reply) != MSG_METHOD_RETURN { return .None }
+    let root = iter_zero()
+    if TrayC.dbus_message_iter_init(reply, mut root) == 0 { return .None }
+    let kind = cur_type(mut root)
+    if kind == T_U32 {
+        let _revision = take_u32(mut root)
+        if cur_type(mut root) != T_STRUCT { return .None }
+        return .Some(parse_menu_children(mut root))
+    }
+    if kind == T_STRUCT {
+        let top = iter_zero()
+        TrayC.dbus_message_iter_recurse(mut root, mut top)
+        if cur_type(mut top) != T_U32 { return .None }
+        let _revision = take_u32(mut top)
+        if cur_type(mut top) != T_STRUCT { return .None }
+        return .Some(parse_menu_children(mut top))
+    }
+    .None
+}
+
+priv fn fetch_menu_layout(conn: u64, service: str, menu_path: str, parent_id: i32) -> Option<Vec<MenuEntry>> needs { TrayC } {
+    if conn == 0 || service.is_empty() || menu_path.is_empty() { return .None }
+    let ask = new_call(service, menu_path, MENU_IFACE, "AboutToShow")
+    if ask != 0 {
+        let ait = iter_zero()
+        TrayC.dbus_message_iter_init_append(ask, mut ait)
+        add_i32(mut ait, parent_id)
+        let ar = send_call_sync(conn, ask, 250)
+        if ar != 0 { TrayC.dbus_message_unref(ar) }
+    }
+    let msg = new_call(service, menu_path, MENU_IFACE, "GetLayout")
+    if msg == 0 { return .None }
+    let it = iter_zero()
+    TrayC.dbus_message_iter_init_append(msg, mut it)
+    add_i32(mut it, parent_id)
+    add_i32(mut it, 1)
+    let names = open_child(mut it, T_ARRAY, std.ffi.CStr.as_ptr(c"s"))
+    close_child(mut it, mut names)
+    let reply = send_call_sync(conn, msg, 450)
+    if reply == 0 { return .None }
+    let res = parse_menu_reply(reply)
+    TrayC.dbus_message_unref(reply)
+    res
+}
+
+priv fn send_menu_event(conn: u64, service: str, menu_path: str, id: i32, event_id: str) needs { TrayC } {
+    if conn == 0 { return }
+    let msg = new_call(service, menu_path, MENU_IFACE, "Event")
+    if msg == 0 { return }
+    let it = iter_zero()
+    TrayC.dbus_message_iter_init_append(msg, mut it)
+    add_i32(mut it, id)
+    add_str(mut it, T_STRING, event_id)
+    let var = open_child(mut it, T_VARIANT, std.ffi.CStr.as_ptr(c"i"))
+    add_i32(mut var, 0)
+    close_child(mut it, mut var)
+    add_u32(mut it, T_U32, 0)
+    let _ = send_call_void(conn, msg)
+}
+
+priv fn menu_has_visible(t: TrayState) -> bool {
+    for i in 0..t.menu_entries.len() {
+        if t.menu_entries.get_view(i) is .Some(e) {
+            if e.visible && !e.separator { return true }
+        }
+    }
+    false
+}
+
+priv fn menu_first_selectable(t: TrayState) -> u64 {
+    for i in 0..t.menu_entries.len() {
+        if t.menu_entries.get_view(i) is .Some(e) {
+            if e.visible && !e.separator && e.enabled { return i }
+        }
+    }
+    0
+}
+
+priv fn menu_entry_selectable(t: TrayState, idx: u64) -> bool {
+    if t.menu_entries.get_view(idx) is .Some(e) {
+        return e.visible && !e.separator && e.enabled
+    }
+    false
+}
+
+priv fn menu_move_selection(t: TrayState, delta: i64) -> u64 {
+    let len = t.menu_entries.len()
+    if len == 0 { return t.menu_sel }
+    let mut_sel = t.menu_sel
+    if mut_sel >= len { mut_sel = 0 }
+    let step: u64 = if delta >= 0 { 0 } else { 1 }
+    let count: u64 = 0
+    while count < len {
+        let cand = if step == 0 {
+            if mut_sel + 1 >= len { 0 } else { mut_sel + 1 }
+        } else {
+            if mut_sel == 0 { len - 1 } else { mut_sel - 1 }
+        }
+        mut_sel = cand
+        if menu_entry_selectable(t, cand) { return cand }
+        count += 1
+    }
+    t.menu_sel
+}
+
+priv fn menu_hit_entry(t: TrayState, x: f64, ev_y: f64) -> Option<u64> {
+    let _ = x
+    let cur: f64 = MENU_PAD + if t.menu_stack.len() > 0 { MENU_ROW } else { 0.0 }
+    let cursor: f64 = cur
+    for i in 0..t.menu_entries.len() {
+        if t.menu_entries.get_view(i) is .Some(e) {
+            if e.visible {
+                if e.separator {
+                    cursor += MENU_SEP
+                } else {
+                    if cursor <= ev_y && ev_y < cursor + MENU_ROW { return .Some(i) }
+                    cursor += MENU_ROW
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn reload_current_menu(mut t: TrayState) needs { TrayC } {
+    if !t.menu_open { return }
+    let svc = t.menu_service.clone()
+    let mpath = t.menu_path.clone()
+    let parent = t.menu_parent
+    let opt = fetch_menu_layout(t.conn, svc, mpath, parent)
+    if opt is .Some(entries) {
+        t.menu_entries = entries
+        t.menu_sel = menu_first_selectable(t)
+        if t.menu_sel >= t.menu_entries.len() { t.menu_sel = 0 }
+    }
+    t.menu_dirty = false
+}
+
+priv fn menu_open_sub(mut t: TrayState, id: i32) -> bool needs { TrayC } {
+    let svc = t.menu_service.clone()
+    let mpath = t.menu_path.clone()
+    let opt = fetch_menu_layout(t.conn, svc, mpath, id)
+    if opt is .Some(entries) {
+        if entries.len() > 0 {
+            t.menu_stack.push(t.menu_parent)
+            t.menu_parent = id
+            t.menu_entries = entries
+            t.menu_sel = menu_first_selectable(t)
+            if t.menu_sel >= t.menu_entries.len() { t.menu_sel = 0 }
+            t.menu_dirty = false
+            return true
+        }
+    }
+    false
+}
+
+priv fn menu_go_back(mut t: TrayState) needs { TrayC } {
+    if t.menu_stack.len() > 0 {
+        let prev = t.menu_stack.pop() ?? 0
+        t.menu_parent = prev
+        let svc = t.menu_service.clone()
+        let mpath = t.menu_path.clone()
+        let opt = fetch_menu_layout(t.conn, svc, mpath, prev)
+        if opt is .Some(entries) {
+            t.menu_entries = entries
+            t.menu_sel = menu_first_selectable(t)
+            if t.menu_sel >= t.menu_entries.len() { t.menu_sel = 0 }
+        }
+        t.menu_dirty = false
+    } else {
+        close_menu(mut t)
+    }
+}
+
+priv fn open_menu_for_item(mut t: TrayState, index: u64) -> bool needs { TrayC } {
+    if t.conn == 0 { return false }
+    let found = false
+    let svc: str = ""
+    let mpath: str = ""
+    if t.items.get_view(index) is .Some(it) {
+        if it.has_menu && !it.menu_path.is_empty() {
+            found = true
+            svc = it.service.clone()
+            mpath = it.menu_path.clone()
+        }
+    }
+    if !found { return false }
+    let opt = fetch_menu_layout(t.conn, svc, mpath, 0)
+    if opt is .Some(entries) {
+        t.menu_open = true
+        t.menu_service = svc
+        t.menu_path = mpath
+        t.menu_parent = 0
+        t.menu_entries = entries
+        t.menu_item_index = index
+        t.menu_stack.clear()
+        t.menu_sel = menu_first_selectable(t)
+        if t.menu_sel >= t.menu_entries.len() { t.menu_sel = 0 }
+        t.menu_dirty = false
+        if !menu_has_visible(t) {
+            close_menu(mut t)
+            return false
+        }
+        return true
+    }
+    false
+}
+
+priv fn menu_activate_entry(mut t: TrayState, idx: u64) -> bool needs { TrayC } {
+    let found = false
+    let eid: i32 = 0
+    let enabled = false
+    let separator = false
+    let submenu = false
+    if t.menu_entries.get_view(idx) is .Some(e) {
+        found = true
+        eid = e.id
+        enabled = e.enabled
+        separator = e.separator
+        submenu = e.submenu
+    }
+    if !found || separator || !enabled { return false }
+    if submenu {
+        let _ = menu_open_sub(mut t, eid)
+        return false
+    }
+    let svc = t.menu_service.clone()
+    let mpath = t.menu_path.clone()
+    let conn = t.conn
+    close_menu(mut t)
+    send_menu_event(conn, svc, mpath, eid, "clicked")
+    true
+}
+
+// ---------- SNI actions ----------
+
+priv fn send_two_i32_item(conn: u64, service: str, path: str, member: str) needs { TrayC } {
+    if conn == 0 { return }
+    let msg = new_call(service, path, ITEM_IFACE, member)
+    if msg == 0 { return }
+    let it = iter_zero()
+    TrayC.dbus_message_iter_init_append(msg, mut it)
+    add_i32(mut it, 0)
+    add_i32(mut it, 0)
+    let _ = send_call_void(conn, msg)
+}
+
+priv fn send_scroll_item(conn: u64, service: str, path: str, delta: i32) needs { TrayC } {
+    if conn == 0 { return }
+    let msg = new_call(service, path, ITEM_IFACE, "Scroll")
+    if msg == 0 { return }
+    let it = iter_zero()
+    TrayC.dbus_message_iter_init_append(msg, mut it)
+    add_i32(mut it, delta)
+    add_str(mut it, T_STRING, "vertical")
+    let _ = send_call_void(conn, msg)
+}
+
+// ---------- Refresh and lifecycle ----------
+
+priv fn handle_reply_message(mut t: TrayState, msg: u64) needs { TrayC, std.sys.Env, std.sys.Fs } {
+    let serial = TrayC.dbus_message_get_reply_serial(msg)
+    let pi: i64 = -1
+    for i in 0..t.pending_calls.len() {
+        if t.pending_calls.get_view(i) is .Some(pc) {
+            if pc.serial == serial { pi = i.to_i64() }
+        }
+    }
+    if pi < 0 { return }
+    let idxp = pi.to_u64()
+    let reg = if t.pending_calls.get_view(idxp) is .Some(pc) { pc.registration.clone() } else { "" }
+    let r = try t.pending_calls.remove(idxp)
+    match r {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+    if item_index_by_registration(t, reg) is .Some(idx) {
+        let parsed: Option<Props> = if TrayC.dbus_message_get_type(msg) == MSG_METHOD_RETURN {
+            parse_props_reply(msg)
+        } else {
+            .None
+        }
+        if parsed is .Some(props) {
+            let sl = t.items.slice_mut(idx, idx + 1)
+            apply_item_props(mut sl[0], move props)
+            sl[0].fetching = false
+            sl[0].dirty = false
+        } else {
+            let sl = t.items.slice_mut(idx, idx + 1)
+            sl[0].fetching = false
+            sl[0].dirty = false
+        }
+    }
+}
+
+priv fn expire_pending(mut t: TrayState) {
+    let now = std.perf.now_ns()
+    let i = t.pending_calls.len()
+    while i > 0 {
+        i -= 1
+        let expired = if t.pending_calls.get_view(i) is .Some(pc) { now > pc.deadline_ns } else { false }
+        if expired {
+            let reg = if t.pending_calls.get_view(i) is .Some(pc) { pc.registration.clone() } else { "" }
+            let r = try t.pending_calls.remove(i)
+            match r {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+            if item_index_by_registration(t, reg) is .Some(idx) {
+                let sl = t.items.slice_mut(idx, idx + 1)
+                sl[0].fetching = false
+                sl[0].dirty = false
+            }
+        }
+    }
+}
+
+priv fn request_dirty_items(mut t: TrayState) needs { TrayC } {
+    let i: u64 = 0
+    while i < t.items.len() {
+        let want = if t.items.get_view(i) is .Some(it) { it.dirty && !it.fetching } else { false }
+        if want { request_item_props(mut t, i) }
+        i += 1
+    }
+}
+
+priv fn tray_init_impl() -> TrayState needs { TrayC } {
+    let t = TrayState {
+        items: Vec.new<TrayItem>(),
+        conn: 0,
+        unique_name: "",
+        watcher_owned: false,
+        watcher_has_host: false,
+        host_name: "",
+        host_owned: false,
+        next_reconnect_ms: 0,
+        menu_open: false,
+        menu_item_index: 0,
+        menu_service: "",
+        menu_path: "",
+        menu_parent: 0,
+        menu_stack: Vec.new<i32>(),
+        menu_entries: Vec.new<MenuEntry>(),
+        menu_sel: 0,
+        menu_dirty: false,
+        pending: Vec.new<PendingItem>(),
+        pending_calls: Vec.new<PendingProps>(),
+    }
+    connect_bus(mut t)
+    process_pending_items(mut t)
+    t
+}
+
+pub fn tray.init() -> TrayState needs { TrayC } {
+    tray_init_impl()
+}
+
+priv fn tray_tick_impl(mut t: TrayState, now_ms: i64) needs { TrayC, std.sys.Env, std.sys.Fs } {
+    if t.conn == 0 {
+        if now_ms < t.next_reconnect_ms { return }
+        connect_bus(mut t)
+        if t.conn == 0 {
+            t.next_reconnect_ms = now_ms + 2000
+        } else {
+            t.next_reconnect_ms = 0
+        }
+        return
+    }
+    pump_messages(mut t)
+    if t.conn == 0 {
+        t.next_reconnect_ms = now_ms + 2000
+        return
+    }
+    process_pending_items(mut t)
+    expire_pending(mut t)
+    request_dirty_items(mut t)
+    if t.menu_open && t.menu_dirty {
+        reload_current_menu(mut t)
+    }
+}
+
+pub fn tray.tick(mut t: TrayState, now_ms: i64) needs { TrayC, std.sys.Env, std.sys.Fs } {
+    tray_tick_impl(mut t, now_ms)
+}
+
+pub fn tray.item_size(t: TrayState) -> Size {
+    let _ = t
+    Size { w: 30.0, h: 26.0 }
+}
+
+priv fn tray_click_impl(mut t: TrayState, index: u64, button: u32, mut actions: Actions) -> bool needs { TrayC } {
+    let _ = actions
+    let found = false
+    let svc: str = ""
+    let path: str = ""
+    let has_menu = false
+    let only_menu = false
+    if t.items.get_view(index) is .Some(it) {
+        found = true
+        svc = it.service.clone()
+        path = it.path.clone()
+        has_menu = it.has_menu
+        only_menu = it.only_menu
+    }
+    if !found || t.conn == 0 { return false }
+    if button == 2 {
+        send_two_i32_item(t.conn, svc, path, "SecondaryActivate")
+        return false
+    }
+    if button == 3 {
+        if has_menu { return open_menu_for_item(mut t, index) }
+        return false
+    }
+    if button == 1 {
+        if only_menu {
+            if has_menu { return open_menu_for_item(mut t, index) }
+            send_two_i32_item(t.conn, svc, path, "Activate")
+            return false
+        }
+        send_two_i32_item(t.conn, svc, path, "Activate")
+    }
+    false
+}
+
+pub fn tray.click(mut t: TrayState, index: u64, button: u32, mut actions: Actions) -> bool needs { TrayC } {
+    tray_click_impl(mut t, index, button, mut actions)
+}
+
+priv fn tray_scroll_impl(mut t: TrayState, index: u64, delta: f64) needs { TrayC } {
+    if delta == 0.0 || t.conn == 0 { return }
+    let found = false
+    let svc: str = ""
+    let path: str = ""
+    if t.items.get_view(index) is .Some(it) {
+        found = true
+        svc = it.service.clone()
+        path = it.path.clone()
+    }
+    if !found { return }
+    let d: i32 = if delta > 0.0 { 120 } else { -120 }
+    send_scroll_item(t.conn, svc, path, d)
+}
+
+pub fn tray.scroll(mut t: TrayState, index: u64, delta: f64) needs { TrayC } {
+    tray_scroll_impl(mut t, index, delta)
+}
+
+priv fn tray_popup_open_impl(t: TrayState) -> bool {
+    t.menu_open
+}
+
+pub fn tray.popup_open(t: TrayState) -> bool {
+    tray_popup_open_impl(t)
+}
+
+priv fn popup_height_for(t: TrayState) -> f64 {
+    let h = MENU_PAD * 2.0
+    if t.menu_stack.len() > 0 { h += MENU_ROW }
+    let mut_h = h
+    for i in 0..t.menu_entries.len() {
+        if t.menu_entries.get_view(i) is .Some(e) {
+            if e.visible {
+                if e.separator { mut_h += MENU_SEP } else { mut_h += MENU_ROW }
+            }
+        }
+    }
+    if mut_h <= MENU_PAD * 2.0 + 0.1 { mut_h = MENU_PAD * 2.0 + MENU_ROW }
+    mut_h
+}
+
+priv fn tray_popup_size_impl(t: TrayState) -> Size {
+    Size { w: MENU_WIDTH, h: popup_height_for(t) }
+}
+
+pub fn tray.popup_size(t: TrayState) -> Size {
+    tray_popup_size_impl(t)
+}
+
+pub fn tray.draw_item(p: Painter, t: TrayState, index: u64, theme: Theme, rect: Rect, hovered: bool) -> () needs { UiC } {
+    let _ = hovered
+    if t.items.get_view(index) is .None { return }
+    let attention = false
+    let has_icon = false
+    if t.items.get_view(index) is .Some(it) {
+        attention = it.status == .NeedsAttention
+        has_icon = it.icon.is_some()
+    }
+    if has_icon {
+        if t.items.get_view(index) is .Some(it) {
+            if it.icon is .Some(img) {
+                let size = 18.0
+                let iw = img.width.to_f64()
+                let ih = img.height.to_f64()
+                let scale = std.f64.min(size / iw, size / ih)
+                let dw = iw * scale
+                let dh = ih * scale
+                let dx = rect.x + (rect.w - dw) / 2.0
+                let dy = rect.y + (rect.h - dh) / 2.0
+                ui.image(p, dx, dy, dw, dh, img)
+            }
+        }
+    }
+    if !has_icon {
+        let glyph = "•"
+        let gw = ui.text_width(p, theme, glyph, 14.0, true, false)
+        let gh = ui.text_height(p, theme, glyph, 14.0, true, false)
+        let gx = rect.x + (rect.w - gw) / 2.0
+        let gy = rect.y + (rect.h - gh) / 2.0
+        let _ = ui.text(p, theme, gx, gy, glyph, 14.0, if attention { theme.bright } else { theme.dim }, true, false)
+    }
+}
+
+priv fn tray_draw_popup_impl(p: Painter, t: TrayState, theme: Theme, size: Size) -> () needs { UiC } {
+    ui.rect(p, 0.0, 0.0, size.w, size.h, theme.popup)
+    ui.border(p, 0.0, 0.0, size.w, size.h, theme.border, 1.0)
+    let y: f64 = MENU_PAD
+    if t.menu_stack.len() > 0 {
+        ui.rect(p, 1.0, y, size.w - 2.0, MENU_ROW, theme.hover)
+        ui.text(p, theme, MENU_PAD, y + 5.0, "← Back", 13.0, theme.secondary, false, false)
+        y += MENU_ROW
+    }
+    for i in 0..t.menu_entries.len() {
+        if t.menu_entries.get_view(i) is .Some(e) {
+            if e.visible {
+                if e.separator {
+                    ui.line(p, MENU_PAD, y + MENU_SEP / 2.0, size.w - MENU_PAD, y + MENU_SEP / 2.0, theme.border, 1.0)
+                    y += MENU_SEP
+                } else {
+                    let selected = i == t.menu_sel && e.enabled
+                    if selected {
+                        ui.rect(p, 1.0, y, size.w - 2.0, MENU_ROW, theme.selected)
+                    }
+                    let color = if !e.enabled { theme.dim } else if selected { theme.bright } else { theme.text }
+                    let toggle_w: f64 = if e.toggle != 0 { 18.0 } else { 0.0 }
+                    if e.toggle == 1 {
+                        let mark = if e.checked { "✓" } else { " " }
+                        ui.text(p, theme, MENU_PAD, y + 5.0, mark, 13.0, color, true, false)
+                    } else if e.toggle == 2 {
+                        let mark = if e.checked { "●" } else { "○" }
+                        ui.text(p, theme, MENU_PAD, y + 5.0, mark, 13.0, color, true, false)
+                    }
+                    let arrow_w: f64 = if e.submenu { 18.0 } else { 0.0 }
+                    let label_w = size.w - MENU_PAD * 2.0 - toggle_w - arrow_w
+                    ui.text_elide(p, theme, MENU_PAD + toggle_w, y + 5.0, label_w, e.label, 13.0, color, false, false)
+                    if e.submenu {
+                        ui.text(p, theme, size.w - MENU_PAD - 10.0, y + 5.0, "›", 13.0, theme.secondary, true, false)
+                    }
+                    y += MENU_ROW
+                }
+            }
+        }
+    }
+}
+
+pub fn tray.draw_popup(p: Painter, t: TrayState, theme: Theme, size: Size) -> () needs { UiC } {
+    tray_draw_popup_impl(p, t, theme, size)
+}
+
+priv fn tray_popup_event_impl(mut t: TrayState, ev: Event, size: Size, mut actions: Actions) -> bool needs { TrayC } {
+    let _ = size
+    let _ = actions
+    if !t.menu_open { return false }
+    match ev.kind {
+        .Move => {
+            if menu_hit_entry(t, ev.x, ev.y) is .Some(idx) {
+                t.menu_sel = idx
+            }
+            false
+        },
+        .Leave => false,
+        .Press => {
+            if ev.button == 3 {
+                close_menu(mut t)
+                return true
+            }
+            if ev.button != 1 { return false }
+            if t.menu_stack.len() > 0 && ev.y >= MENU_PAD && ev.y < MENU_PAD + MENU_ROW {
+                menu_go_back(mut t)
+                return false
+            }
+            if menu_hit_entry(t, ev.x, ev.y) is .Some(idx) {
+                t.menu_sel = idx
+                return menu_activate_entry(mut t, idx)
+            }
+            false
+        },
+        .Scroll => {
+            if ev.delta > 0.0 {
+                t.menu_sel = menu_move_selection(t, -1)
+            } else if ev.delta < 0.0 {
+                t.menu_sel = menu_move_selection(t, 1)
+            }
+            false
+        },
+        .Key => {
+            if ev.key == 0xff1b {
+                if t.menu_stack.len() > 0 {
+                    menu_go_back(mut t)
+                    return false
+                }
+                close_menu(mut t)
+                return true
+            }
+            if ev.key == 0xff0d || ev.key == 0xff8d {
+                return menu_activate_entry(mut t, t.menu_sel)
+            }
+            if ev.key == 0xff52 {
+                t.menu_sel = menu_move_selection(t, -1)
+                return false
+            }
+            if ev.key == 0xff54 {
+                t.menu_sel = menu_move_selection(t, 1)
+                return false
+            }
+            if ev.key == 0xff51 {
+                if t.menu_stack.len() > 0 {
+                    menu_go_back(mut t)
+                }
+                return false
+            }
+            if ev.key == 0xff53 {
+                if menu_entry_selectable(t, t.menu_sel) {
+                    if t.menu_entries.get_view(t.menu_sel) is .Some(e) {
+                        let id = e.id
+                        let sub = e.submenu
+                        if sub {
+                            let _ = menu_open_sub(mut t, id)
+                        }
+                    }
+                }
+                return false
+            }
+            false
+        },
+        .Release => false,
+        .Text => false,
+    }
+}
+
+pub fn tray.popup_event(mut t: TrayState, ev: Event, size: Size, mut actions: Actions) -> bool needs { TrayC } {
+    tray_popup_event_impl(mut t, ev, size, mut actions)
+}

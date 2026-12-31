@@ -1,0 +1,4 @@
+Workspace {
+    members: ["app", "vendor/libwayland-blood"]
+    toolchain: "0.0.28"
+}

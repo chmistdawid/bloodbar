@@ -1,0 +1,745 @@
+/// Pure-logic tests for widgets.blood. No process, clipboard or desktop actions.
+namespace bloodbar
+
+priv fn seed_test_media(mut w: WidgetsState, instance: str, length_ms: u64) {
+    let p = PlayerInfo {
+        identity: "Firefox",
+        instance: instance.clone(),
+        track_title: "Song",
+        track_artist: "Artist",
+        is_playing: false,
+        can_seek: length_ms > 0u64,
+        can_go_previous: true,
+        can_go_next: true,
+        can_play: true,
+        can_pause: true,
+        can_toggle_playing: true,
+        position_ms: 1000u64,
+        length_ms,
+    }
+    apply_player_info(mut w, move p)
+}
+
+
+test "timer duration and countdown formatting" {
+    assert widgets.duration(0i64) == "0:00"
+    assert widgets.duration(5i64) == "0:05"
+    assert widgets.duration(59i64) == "0:59"
+    assert widgets.duration(60i64) == "1:00"
+    assert widgets.duration(1500i64) == "25:00"
+    assert widgets.duration(300i64) == "5:00"
+    assert widgets.duration(-4i64) == "0:00"
+    let w = widgets.init(1000i64)
+    assert widgets.countdown(w) == "25:00"
+}
+
+test "focus timer toggle and reset" {
+    let w = widgets.init(1000i64)
+    assert !widgets.timer_running(w)
+    assert w.remaining == 1500i64 && !w.on_break
+    widgets.toggle_timer(mut w, 2000i64)
+    assert widgets.timer_running(w)
+    assert w.deadline_ms == 2000i64 + 1500i64 * 1000i64
+    widgets.toggle_timer(mut w, 3000i64)
+    assert !widgets.timer_running(w)
+    assert w.deadline_ms == 0i64
+    widgets.reset_timer(mut w, true)
+    assert w.on_break && w.remaining == 300i64 && w.deadline_ms == 0i64
+    assert widgets.countdown(w) == "5:00"
+    widgets.toggle_timer(mut w, 4000i64)
+    assert widgets.timer_running(w) && w.deadline_ms == 4000i64 + 300i64 * 1000i64
+    widgets.reset_timer(mut w, false)
+    assert !w.on_break && w.remaining == 1500i64
+}
+
+test "clipboard history bounds, distinctness and order" {
+    let w = widgets.init(0i64)
+    clip_add(mut w, "alpha")
+    clip_add(mut w, "beta")
+    clip_add(mut w, "alpha")
+    assert w.clips.len() == 2u64
+    assert w.clips[0] == "alpha" && w.clips[1] == "beta"
+    clip_add(mut w, "   \n\t ")
+    assert w.clips.len() == 2u64
+    let big = std.text.repeat("x", 16385u64)
+    clip_add(mut w, big)
+    assert w.clips.len() == 2u64
+    let exact = std.text.repeat("y", 16384u64)
+    clip_add(mut w, exact)
+    assert w.clips.len() == 3u64 && w.clips[0].len() == 16384u64
+    for i in 0..35u64 {
+        clip_add(mut w, "item-${i}")
+    }
+    assert w.clips.len() == 30u64
+    assert w.clips[0] == "item-34" && w.clips[29] == "item-5"
+}
+
+test "clipboard filtering, capture toggle and clear" {
+    let w = widgets.init(0i64)
+    clip_add(mut w, "Foo bar")
+    clip_add(mut w, "baz")
+    clip_add(mut w, "second FOO")
+    assert filtered_clips(w).len() == 3u64
+    w.clip_search = "foo"
+    let hits = filtered_clips(w)
+    assert hits.len() == 2u64 && hits[0] == "second FOO" && hits[1] == "Foo bar"
+    w.clip_search = "zzz"
+    assert filtered_clips(w).len() == 0u64
+    w.clip_search = ""
+    assert w.capture
+    assert clip_ingest(mut w, "\"partial")
+    widgets.toggle_capture(mut w)
+    assert !w.capture && w.clip_pending.is_empty()
+    w.watcher_failed = true
+    widgets.toggle_capture(mut w)
+    assert w.capture && !w.watcher_failed
+    assert clip_ingest(mut w, "\"pending")
+    widgets.clear_clips(mut w)
+    assert w.clips.len() == 0u64 && w.clip_scroll == 0u64
+    assert w.clip_pending.is_empty() && w.clip_discard
+}
+
+test "clipboard stream ingestion frames and limits" {
+    let w = widgets.init(0i64)
+    assert clip_ingest(mut w, "\"hel")
+    assert w.clip_pending == "\"hel" && w.clips.len() == 0u64
+    assert clip_ingest(mut w, "lo\\nworld\"\n\"second\"\n42\n\n{bad\n\"third\"\n")
+    assert w.clip_pending.is_empty()
+    assert w.clips.len() == 3u64
+    assert w.clips[0] == "third" && w.clips[1] == "second" && w.clips[2] == "hello\nworld"
+    let huge = std.text.repeat("x", MAX_CLIP_FRAME_BYTES + 1u64)
+    assert !clip_ingest(mut w, huge)
+    assert w.clip_pending.is_empty() && w.clips.len() == 3u64
+    let burst = std.text.with_capacity(140000u64)
+    for i in 0..8u64 {
+        burst.push("\"")
+        burst.push(std.text.repeat("b", 15000u64 + i))
+        burst.push("\"\n")
+    }
+    assert clip_ingest(mut w, burst)
+    assert w.clips.len() == 11u64
+}
+
+priv fn run_watch_filter(state: Option<str>, input: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("python3")
+    std.sys.arg(mut cmd, "-u")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, watch_script())
+    let env = Vec.new<str>()
+    env.push("PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+    if state is .Some(value) {
+        env.push("CLIPBOARD_STATE=${value}")
+    }
+    cmd.env = .Some(env)
+    std.sys.timeout(mut cmd, 2_000_000_000u64)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch { std.sys.IoError { .. } => { assert false; return "" } }
+    let payload = std.bytes.of_str(input)
+    let _ = try { child.write_all(payload.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    child.close_stdin()
+    let out = std.bytes.Bytes.new()
+    loop {
+        let n = child.read_stdout_some(mut out) catch { std.sys.IoError { .. } => { assert false; break } }
+        if n == 0u64 { break }
+    }
+    let exit = child.wait() catch { std.sys.IoError { .. } => { assert false; return "" } }
+    match exit {
+        .Code { code } => assert code == 0u8,
+        _ => assert false,
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "clipboard watcher script guards privacy and parent death" {
+    let script = watch_script()
+    assert script.contains("CLIPBOARD_STATE")
+    assert script.contains("=='data'")
+    assert !script.contains("getenv('CLIPBOARD_STATE','data')")
+    assert script.contains("read(16385)")
+    assert script.contains("len(d)<=16384")
+    assert script.contains("sys.stdout.write")
+    assert !script.contains("open(")
+    let wrapper = watch_wrapper()
+    assert wrapper.contains("wl-paste --type text --watch python3")
+    assert wrapper.contains("exec 3<&0")
+    assert wrapper.contains("cat <&3")
+    assert !wrapper.contains("sleep")
+}
+
+test "clipboard watcher filter requires explicit data state" {
+    provide { std.sys.Host } {
+        let secret = "synthetic secret clip"
+        assert run_watch_filter(.None, secret).is_empty()
+        assert run_watch_filter(.Some("sensitive"), secret).is_empty()
+        assert run_watch_filter(.Some("nil"), secret).is_empty()
+        assert run_watch_filter(.Some("clear"), secret).is_empty()
+        let accepted = run_watch_filter(.Some("data"), secret)
+        assert accepted == "\"synthetic secret clip\"\n"
+    }
+}
+
+test "clipboard watcher filter enforces size and whitespace bounds" {
+    provide { std.sys.Host } {
+        let exact = std.text.repeat("y", 16384u64)
+        let accepted = run_watch_filter(.Some("data"), exact)
+        assert accepted.len() == 16384u64 + 3u64
+        assert decode_clip_line(accepted.trim()) is .Some(value) && value.len() == 16384u64
+        let over = std.text.repeat("z", 16385u64)
+        assert run_watch_filter(.Some("data"), over).is_empty()
+        assert run_watch_filter(.Some("data"), " \n\t ").is_empty()
+    }
+}
+
+test "clipboard search editing and scroll clamping" {
+    let w = widgets.init(0i64)
+    for i in 0..12u64 {
+        clip_add(mut w, "entry-${i}")
+    }
+    assert max_clip_scroll(w) == 5u64
+    w.clip_scroll = 4u64
+    append_search(mut w, "a\nb\tc")
+    assert w.clip_search == "a b c"
+    backspace_search(mut w)
+    assert w.clip_search == "a b "
+    for _ in 0..80u64 {
+        append_search(mut w, "12345")
+    }
+    assert w.clip_search.len() <= 256u64
+    let unicode = "é"
+    w.clip_search = ""
+    append_search(mut w, unicode)
+    backspace_search(mut w)
+    assert w.clip_search.is_empty()
+}
+
+test "text wrapping and whitespace helpers" {
+    let lines = wrap_lines("one two three four", 7u64)
+    assert lines.len() == 3u64 && lines[0] == "one two" && lines[1] == "three" && lines[2] == "four"
+    let hard = wrap_lines("abcdefghij", 4u64)
+    assert hard.len() == 3u64 && hard[0] == "abcd" && hard[2] == "ij"
+    let paras = wrap_lines("a\n\nb", 10u64)
+    assert paras.len() == 3u64 && paras[1].is_empty()
+    assert collapse_ws("  hello   world\nagain ") == "hello world again"
+    assert pad_label("CPU", 8u64) == "CPU     "
+    assert pad_label("long-label", 4u64) == "long-label"
+}
+
+test "formatting helpers" {
+    assert opt_u8_percent(.Some(42u8)) == "42%"
+    assert opt_u8_percent(.None) == "—"
+    assert opt_u64_rate(.None) == "—"
+    assert opt_u64_rate(.Some(512u64)) == "512 B/s"
+    assert opt_u64_rate(.Some(2048u64)) == "2.0 KiB/s"
+    assert opt_u64_rate(.Some(2u64 * 1048576u64)) == "2.0 MiB/s"
+    assert parse_u64_safe(" 17 ") == 17u64
+    assert parse_u64_safe("nope") == 0u64
+    assert seek_seconds_text(1234u64) == "1.234"
+    assert seek_seconds_text(1200u64) == "1.200"
+    assert seek_seconds_text(1005u64) == "1.005"
+}
+
+test "decode clipboard json line" {
+    assert decode_clip_line("\"hello\\nworld\"") is .Some(value) && value == "hello\nworld"
+    assert decode_clip_line("\"\"") is .Some(empty) && empty.is_empty()
+    assert decode_clip_line("42").is_none()
+    assert decode_clip_line("{bad").is_none()
+}
+
+test "parse dunst history and paused state" {
+    let sample = "{\"type\":\"array\",\"data\":[[{\"appname\":{\"type\":\"string\",\"data\":\"Signal\"},\"summary\":{\"type\":\"string\",\"data\":\"Hi\"},\"body\":{\"type\":\"string\",\"data\":\"There\"}},{\"appname\":{\"type\":\"string\",\"data\":\"Mail\"},\"summary\":{\"type\":\"string\",\"data\":\"Inbox\"},\"body\":{\"type\":\"string\",\"data\":\"\"}}]]}"
+    let parsed = parse_dunst_history(sample)
+    match parsed {
+        .Some(items) => {
+            assert items.len() == 2u64
+            assert items[0].appname == "Signal" && items[0].summary == "Hi" && items[0].body == "There"
+            assert items[1].appname == "Mail" && items[1].body.is_empty()
+        }
+        .None => assert false
+    }
+    assert parse_dunst_history("not json").is_none()
+    assert parse_dunst_paused("true\n") is .Some(a) && a
+    assert parse_dunst_paused("false") is .Some(b) && !b
+    assert parse_dunst_paused("").is_none()
+}
+
+test "parse playerctl lines chooses playing player" {
+    let text = "Paused\tArtist A\tSong A\t60000000\t1000000\tplayer-a\nPlaying\tArtist B\tSong B\t180000000\t25000000\tplayer-b\n"
+    let parsed = parse_player_lines(text)
+    match parsed {
+        .Some(p) => {
+            assert p.identity == "player-b"
+            assert p.track_artist == "Artist B" && p.track_title == "Song B"
+            assert p.is_playing && p.length_ms == 180000u64 && p.position_ms == 25000u64
+            assert p.can_seek && p.can_toggle_playing
+        }
+        .None => assert false
+    }
+    let paused_only = parse_player_lines("Paused\tA\tT\t\t\tplayer-a\n")
+    match paused_only {
+        .Some(p2) => assert !p2.is_playing && p2.length_ms == 0u64 && !p2.can_seek,
+        .None => assert false
+    }
+    assert parse_player_lines("").is_none()
+}
+
+test "popup heights adapt to widget state" {
+    let w = widgets.init(0i64)
+    assert microphone_height(w) == 127.0
+    w.mic_available = true
+    assert microphone_height(w) == 165.0
+    w.mic_description = "Scarlett Solo"
+    assert microphone_height(w) == 165.0
+    w.clip_search = "none"
+    assert clipboard_height(w) == 187.0
+    w.clip_search = ""
+    w.watcher_failed = true
+    assert clipboard_height(w) == 187.0
+    w.watcher_failed = false
+    clip_add(mut w, "one")
+    clip_add(mut w, "two")
+    assert clipboard_height(w) == 227.0
+    assert notifications_height(w) == 151.0
+    w.notifications.push(NotificationItem { appname: "App", summary: "Short", body: "" })
+    assert notifications_height(w) > 151.0
+}
+
+test "parse mpris capabilities" {
+    let sample = "{\"type\":\"a{sv}\",\"data\":[{\"CanGoPrevious\":{\"type\":\"b\",\"data\":false},\"CanGoNext\":{\"type\":\"b\",\"data\":true},\"CanPlay\":{\"type\":\"b\",\"data\":false},\"CanPause\":{\"type\":\"b\",\"data\":true},\"CanControl\":{\"type\":\"b\",\"data\":true},\"CanSeek\":{\"type\":\"b\",\"data\":true}}]}"
+    match parse_mpris_caps(sample) {
+        .Some(c) => {
+            assert !c.0 && c.1 && !c.2 && c.3 && c.4
+        }
+        .None => assert false
+    }
+    assert parse_mpris_caps("bad").is_none()
+}
+
+test "widget menu follows configured subset order" {
+    provide { std.sys.Fs.Empty, std.sys.Process.Test } {
+        let d = data.init(0i64)
+        let w = widgets.init(0i64)
+        assert w.menu_pages.len() == 7u64
+        assert widgets.popup_height(w, d, "") == 79.0 + 7.0 * ENTRY_H
+        let subset: Vec<str> = []
+        subset.push("Media")
+        subset.push("Hardware")
+        assert widgets.set_menu(mut w, .Some(subset))
+        assert w.menu_pages.len() == 2u64
+        assert w.menu_pages[0] == "Media" && w.menu_pages[1] == "Hardware"
+        assert widgets.popup_height(w, d, "") == 79.0 + 2.0 * ENTRY_H
+        let same: Vec<str> = []
+        same.push("Media")
+        same.push("Hardware")
+        assert !widgets.set_menu(mut w, .Some(same))
+        assert w.popup_page.is_empty() && w.menu_index == 0i64
+        let acts = actions.new()
+        let rect = Rect { x: 0.0, y: 0.0, w: 350.0, h: 147.0 }
+        let down = Event { kind: .Key, x: 0.0, y: 0.0, button: 0, delta: 0.0, key: KEY_DOWN, modifiers: 0, text: "" }
+        let up = Event { kind: .Key, x: 0.0, y: 0.0, button: 0, delta: 0.0, key: KEY_UP, modifiers: 0, text: "" }
+        let enter = Event { kind: .Key, x: 0.0, y: 0.0, button: 0, delta: 0.0, key: KEY_RETURN, modifiers: 0, text: "" }
+        assert !widgets.popup_event(mut w, d, "", down, rect, mut acts)
+        assert w.menu_index == 1i64
+        assert !widgets.popup_event(mut w, d, "", down, rect, mut acts)
+        assert w.menu_index == 1i64
+        assert !widgets.popup_event(mut w, d, "", up, rect, mut acts)
+        assert w.menu_index == 0i64
+        assert !widgets.popup_event(mut w, d, "", enter, rect, mut acts)
+        assert w.popup_page == "Media"
+        // Back returns to the configured menu, not the full menu.
+        let back = Event { kind: .Press, x: 20.0, y: 20.0, button: 1, delta: 0.0, key: 0, modifiers: 0, text: "" }
+        assert !widgets.popup_event(mut w, d, "Media", back, rect, mut acts)
+        assert w.popup_page.is_empty()
+        // Mouse row order follows the configured menu.
+        let row1 = Event { kind: .Press, x: 40.0, y: CONTENT_Y + ENTRY_H + 10.0, button: 1, delta: 0.0, key: 0, modifiers: 0, text: "" }
+        assert !widgets.popup_event(mut w, d, "", row1, rect, mut acts)
+        assert w.popup_page == "Hardware"
+    }
+}
+
+test "widget menu empty, clipping and reload reset" {
+    provide { std.sys.Fs.Empty, std.sys.Process.Test } {
+        let d = data.init(0i64)
+        let w = widgets.init(0i64)
+        w.menu_index = 6i64
+        let empty: Vec<str> = []
+        assert widgets.set_menu(mut w, .Some(empty))
+        assert w.menu_pages.len() == 0u64 && w.menu_index == 0i64
+        assert widgets.popup_height(w, d, "") == 79.0
+        let acts = actions.new()
+        let rect = Rect { x: 0.0, y: 0.0, w: 350.0, h: 79.0 }
+        let down = Event { kind: .Key, x: 0.0, y: 0.0, button: 0, delta: 0.0, key: KEY_DOWN, modifiers: 0, text: "" }
+        let enter = Event { kind: .Key, x: 0.0, y: 0.0, button: 0, delta: 0.0, key: KEY_RETURN, modifiers: 0, text: "" }
+        let click = Event { kind: .Press, x: 40.0, y: CONTENT_Y + 10.0, button: 1, delta: 0.0, key: 0, modifiers: 0, text: "" }
+        assert !widgets.popup_event(mut w, d, "", down, rect, mut acts)
+        assert !widgets.popup_event(mut w, d, "", enter, rect, mut acts)
+        assert !widgets.popup_event(mut w, d, "", click, rect, mut acts)
+        assert w.popup_page.is_empty() && w.menu_index == 0i64
+        // Direct pages stay open even when omitted from the menu; Back lands on empty menu.
+        w.popup_page = "Clipboard"
+        assert widgets.popup_height(w, d, "Clipboard") == clipboard_height(w)
+        let back = Event { kind: .Press, x: 20.0, y: 20.0, button: 1, delta: 0.0, key: 0, modifiers: 0, text: "" }
+        assert !widgets.popup_event(mut w, d, "Clipboard", back, rect, mut acts)
+        assert w.popup_page.is_empty()
+        // None restores the full default menu; changed menus clear hover.
+        w.hover_valid = true
+        let two: Vec<str> = []
+        two.push("Notifications")
+        assert widgets.set_menu(mut w, .Some(two))
+        assert !w.hover_valid
+        assert w.menu_pages.len() == 1u64
+        w.menu_index = 0i64
+        assert widgets.set_menu(mut w, .None)
+        assert w.menu_pages.len() == 7u64
+        assert w.menu_pages[0] == "Hardware" && w.menu_pages[6] == "Notifications"
+    }
+}
+
+test "parse playerctl playerInstance with playerName fallback" {
+    let with_instance = parse_player_lines("Playing\tArtist A\tSong A\t180000000\t25000000\tfirefox\tfirefox.instance42\n")
+    match with_instance {
+        .Some(p) => {
+            assert p.identity == "firefox"
+            assert p.instance == "firefox.instance42"
+            assert p.is_playing && p.length_ms == 180000u64 && p.position_ms == 25000u64
+        }
+        .None => assert false
+    }
+    let fallback = parse_player_lines("Paused\tA\tT\t1000000\t0\tspotify\n")
+    match fallback {
+        .Some(p) => assert p.identity == "spotify" && p.instance == "spotify",
+        .None => assert false,
+    }
+    let empty_instance = parse_player_lines("Paused\tA\tT\t1000000\t0\tspotify\t\n")
+    match empty_instance {
+        .Some(p) => assert p.identity == "spotify" && p.instance == "spotify",
+        .None => assert false,
+    }
+    let found_instance = false
+    let found_name = false
+    for a in media_metadata_args() {
+        if a.contains("{{playerInstance}}") { found_instance = true }
+        if a.contains("{{playerName}}") { found_name = true }
+    }
+    assert found_instance && found_name
+}
+
+test "parse realistic busctl mpris capabilities and prefix bus name" {
+    let sample = r##"{"type":"a{sv}","data":[{"PlaybackStatus":{"type":"s","data":"Playing"},"LoopStatus":{"type":"s","data":"None"},"Rate":{"type":"d","data":1.0},"Shuffle":{"type":"b","data":false},"Metadata":{"type":"a{sv}","data":{"mpris:trackid":{"type":"o","data":"/org/mpris/MediaPlayer2/Track/1"},"mpris:length":{"type":"x","data":180000000},"xesam:title":{"type":"s","data":"Song"},"xesam:artist":{"type":"as","data":["Artist"]}}},"Volume":{"type":"d","data":0.5},"Position":{"type":"x","data":25000000},"MinimumRate":{"type":"d","data":1.0},"MaximumRate":{"type":"d","data":1.0},"CanGoNext":{"type":"b","data":false},"CanGoPrevious":{"type":"b","data":true},"CanPlay":{"type":"b","data":true},"CanPause":{"type":"b","data":false},"CanSeek":{"type":"b","data":true},"CanControl":{"type":"b","data":true}}]}"##
+    match parse_mpris_caps(sample) {
+        .Some(c) => assert c.0 && !c.1 && c.2 && !c.3 && c.4,
+        .None => assert false,
+    }
+    let locked = r##"{"type":"a{sv}","data":[{"CanGoPrevious":{"type":"b","data":true},"CanGoNext":{"type":"b","data":true},"CanPlay":{"type":"b","data":true},"CanPause":{"type":"b","data":true},"CanSeek":{"type":"b","data":true},"CanControl":{"type":"b","data":false}}]}"##
+    match parse_mpris_caps(locked) {
+        .Some(c) => assert !c.0 && !c.1 && !c.2 && !c.3 && !c.4,
+        .None => assert false,
+    }
+    let args = caps_query_args("chromium.instance42")
+    assert args.len() == 9u64
+    assert args[0] == "--user" && args[1] == "--json=short" && args[2] == "call"
+    assert args[3] == "org.mpris.MediaPlayer2.chromium.instance42"
+    assert args[4] == "/org/mpris/MediaPlayer2" && args[5] == "org.freedesktop.DBus.Properties"
+    assert args[6] == "GetAll" && args[7] == "s" && args[8] == "org.mpris.MediaPlayer2.Player"
+}
+
+test "media capabilities persist for same player across metadata refresh" {
+    let w = widgets.init(0i64)
+    let first = player_from_line("Playing\tA\tFirst\t180000000\t0\tfirefox\tfirefox.instance1\n")
+    match first {
+        .Some(p) => apply_player_info(mut w, move p),
+        .None => assert false,
+    }
+    assert apply_player_caps(mut w, "firefox.instance1", (true, false, false, true, false))
+    match w.player {
+        .Some(p) => assert p.can_go_previous && !p.can_go_next && !p.can_play && p.can_pause && p.can_toggle_playing && !p.can_seek,
+        .None => assert false,
+    }
+    assert !apply_player_caps(mut w, "firefox.instance2", (false, true, false, true, true))
+    w.media_caps_next_ms = 7777i64
+    let same = player_from_line("Playing\tA\tSecond\t240000000\t5000000\tfirefox\tfirefox.instance1\n")
+    match same {
+        .Some(p) => apply_player_info(mut w, move p),
+        .None => assert false,
+    }
+    assert w.media_caps_next_ms == 7777i64
+    match w.player {
+        .Some(p) => {
+            assert p.track_title == "Second" && p.length_ms == 240000u64 && p.position_ms == 5000u64
+            assert p.can_go_previous && !p.can_go_next && !p.can_play && p.can_pause && p.can_toggle_playing && !p.can_seek
+        }
+        .None => assert false,
+    }
+    let other = player_from_line("Playing\tA\tThird\t240000000\t5000000\tfirefox\tfirefox.instance2\n")
+    match other {
+        .Some(p) => apply_player_info(mut w, move p),
+        .None => assert false,
+    }
+    assert w.player_instance == "firefox.instance2" && w.media_caps_next_ms == 0i64
+    match w.player {
+        .Some(p) => assert p.instance == "firefox.instance2" && p.can_go_previous && p.can_go_next && p.can_play && p.can_pause && p.can_toggle_playing && p.can_seek,
+        .None => assert false,
+    }
+}
+
+test "same-name browser instances target exact player instance" {
+    let text = "Paused\tA\tFirst\t180000000\t0\tfirefox\tfirefox.instance1\nPlaying\tB\tSecond\t180000000\t0\tfirefox\tfirefox.instance2\n"
+    let parsed = parse_player_lines(text)
+    match parsed {
+        .Some(p) => {
+            assert p.identity == "firefox"
+            assert p.instance == "firefox.instance2"
+            let args = widgets.player_action_args(p.instance, "play-pause")
+            assert args.len() == 3u64
+            assert args[0] == "-p" && args[1] == "firefox.instance2" && args[2] == "play-pause"
+            assert args[1] != p.identity
+        }
+        .None => assert false,
+    }
+    let pause_args = widgets.player_action_args("firefox.instance1", "previous")
+    assert pause_args.len() == 3u64
+    assert pause_args[0] == "-p" && pause_args[1] == "firefox.instance1" && pause_args[2] == "previous"
+    let no_instance = widgets.player_action_args("", "play-pause")
+    assert no_instance.len() == 1u64 && no_instance[0] == "play-pause"
+}
+
+test "asymmetric mpris play pause capabilities recompute toggle state" {
+    let pause_only = r##"{"type":"a{sv}","data":[{"CanGoPrevious":{"type":"b","data":false},"CanGoNext":{"type":"b","data":false},"CanPlay":{"type":"b","data":false},"CanPause":{"type":"b","data":true},"CanSeek":{"type":"b","data":false},"CanControl":{"type":"b","data":true}}]}"##
+    match parse_mpris_caps(pause_only) {
+        .Some(c) => assert !c.0 && !c.1 && !c.2 && c.3 && !c.4,
+        .None => assert false,
+    }
+    let play_only = r##"{"type":"a{sv}","data":[{"CanGoPrevious":{"type":"b","data":false},"CanGoNext":{"type":"b","data":false},"CanPlay":{"type":"b","data":true},"CanPause":{"type":"b","data":false},"CanSeek":{"type":"b","data":false},"CanControl":{"type":"b","data":true}}]}"##
+    match parse_mpris_caps(play_only) {
+        .Some(c) => assert !c.0 && !c.1 && c.2 && !c.3 && !c.4,
+        .None => assert false,
+    }
+    let w = widgets.init(0i64)
+    match player_from_line("Paused\tA\tT\t0\t0\tfirefox\tfirefox.instance1\n") {
+        .Some(p) => apply_player_info(mut w, move p),
+        .None => assert false,
+    }
+    // Paused: only CanPlay allows the Play action.
+    assert apply_player_caps(mut w, "firefox.instance1", (false, false, false, true, false))
+    match w.player {
+        .Some(p) => assert !p.can_play && p.can_pause && !p.can_toggle_playing,
+        .None => assert false,
+    }
+    assert apply_player_caps(mut w, "firefox.instance1", (false, false, true, false, false))
+    match w.player {
+        .Some(p) => assert p.can_play && !p.can_pause && p.can_toggle_playing,
+        .None => assert false,
+    }
+    // Playing: only CanPause allows the Pause action; same-instance metadata changes preserve flags.
+    match player_from_line("Playing\tA\tT\t0\t0\tfirefox\tfirefox.instance1\n") {
+        .Some(p) => apply_player_info(mut w, move p),
+        .None => assert false,
+    }
+    match w.player {
+        .Some(p) => assert p.can_play && !p.can_pause && !p.can_toggle_playing,
+        .None => assert false,
+    }
+    assert apply_player_caps(mut w, "firefox.instance1", (false, false, false, true, false))
+    match w.player {
+        .Some(p) => assert !p.can_play && p.can_pause && p.can_toggle_playing,
+        .None => assert false,
+    }
+    match player_from_line("Paused\tA\tT\t0\t0\tfirefox\tfirefox.instance1\n") {
+        .Some(p) => apply_player_info(mut w, move p),
+        .None => assert false,
+    }
+    match w.player {
+        .Some(p) => assert !p.can_play && p.can_pause && !p.can_toggle_playing,
+        .None => assert false,
+    }
+}
+
+test "optimistic media toggle recomputes enabled for new state" {
+    provide { std.sys.Fs.Empty, std.sys.Process.Test } {
+        let d = data.init(0i64)
+        let w = widgets.init(1000i64)
+        seed_test_media(mut w, "firefox.instance42", 180000u64)
+        assert apply_player_caps(mut w, "firefox.instance42", (true, true, true, false, true))
+        match w.player {
+            .Some(p) => assert !p.is_playing && p.can_play && !p.can_pause && p.can_toggle_playing,
+            .None => assert false,
+        }
+        let rect = Rect { x: 0.0, y: 0.0, w: 350.0, h: 233.0 }
+        let play = Event { kind: .Press, x: 160.0, y: 200.0, button: 1, delta: 0.0, key: 0, modifiers: 0, text: "" }
+        let acts = actions.new()
+        assert !widgets.popup_event(mut w, d, "Media", play, rect, mut acts)
+        assert acts.items.len() == 1u64
+        assert acts.items[0].args.len() == 3u64
+        assert acts.items[0].args[0] == "-p" && acts.items[0].args[1] == "firefox.instance42" && acts.items[0].args[2] == "play-pause"
+        match w.player {
+            .Some(p) => assert p.is_playing && p.can_play && !p.can_pause && !p.can_toggle_playing,
+            .None => assert false,
+        }
+        let acts2 = actions.new()
+        assert !widgets.popup_event(mut w, d, "Media", play, rect, mut acts2)
+        assert acts2.items.len() == 0u64
+    }
+}
+
+test "media buttons target player instance and obey capabilities" {
+    provide { std.sys.Fs.Empty, std.sys.Process.Test } {
+        let d = data.init(0i64)
+        let w = widgets.init(1000i64)
+        seed_test_media(mut w, "firefox.instance42", 180000u64)
+        w.last_now_ms = 5000i64
+        let rect = Rect { x: 0.0, y: 0.0, w: 350.0, h: 233.0 }
+        let prev = Event { kind: .Press, x: 60.0, y: 200.0, button: 1, delta: 0.0, key: 0, modifiers: 0, text: "" }
+        let play = Event { kind: .Press, x: 160.0, y: 200.0, button: 1, delta: 0.0, key: 0, modifiers: 0, text: "" }
+        let next = Event { kind: .Press, x: 240.0, y: 200.0, button: 1, delta: 0.0, key: 0, modifiers: 0, text: "" }
+        let acts = actions.new()
+        assert !widgets.popup_event(mut w, d, "Media", prev, rect, mut acts)
+        assert acts.items.len() == 1u64
+        assert acts.items[0].program == "playerctl"
+        assert acts.items[0].args.len() == 3u64
+        assert acts.items[0].args[0] == "-p" && acts.items[0].args[1] == "firefox.instance42" && acts.items[0].args[2] == "previous"
+        let acts_play = actions.new()
+        assert !widgets.popup_event(mut w, d, "Media", play, rect, mut acts_play)
+        assert acts_play.items.len() == 1u64
+        assert acts_play.items[0].args.len() == 3u64
+        assert acts_play.items[0].args[0] == "-p" && acts_play.items[0].args[1] == "firefox.instance42" && acts_play.items[0].args[2] == "play-pause"
+        match w.player {
+            .Some(p) => assert p.is_playing,
+            .None => assert false,
+        }
+        assert w.media_hold_until_ms == 5000i64 + MEDIA_TOGGLE_HOLD_MS
+        let acts_next = actions.new()
+        assert !widgets.popup_event(mut w, d, "Media", next, rect, mut acts_next)
+        assert acts_next.items.len() == 1u64
+        assert acts_next.items[0].args[0] == "-p" && acts_next.items[0].args[1] == "firefox.instance42" && acts_next.items[0].args[2] == "next"
+        let old = std.mem.take(mut w.player)
+        match move old {
+            .Some(p) => {
+                w.player = .Some(PlayerInfo {
+                    can_seek: false,
+                    can_go_previous: false,
+                    can_go_next: false,
+                    can_toggle_playing: false,
+                    ..p
+                })
+            }
+            .None => assert false,
+        }
+        let acts_off = actions.new()
+        assert !widgets.popup_event(mut w, d, "Media", prev, rect, mut acts_off)
+        assert !widgets.popup_event(mut w, d, "Media", play, rect, mut acts_off)
+        assert !widgets.popup_event(mut w, d, "Media", next, rect, mut acts_off)
+        assert acts_off.items.len() == 0u64
+    }
+}
+
+test "media seek drag targets instance, requires can_seek and cancels on Leave" {
+    provide { std.sys.Fs.Empty, std.sys.Process.Test } {
+        let d = data.init(0i64)
+        let w = widgets.init(1000i64)
+        seed_test_media(mut w, "firefox.instance42", 180000u64)
+        w.last_now_ms = 9000i64
+        let rect = Rect { x: 0.0, y: 0.0, w: 350.0, h: 233.0 }
+        let press = Event { kind: .Press, x: 175.0, y: 135.0, button: 1, delta: 0.0, key: 0, modifiers: 0, text: "" }
+        let move_ev = Event { kind: .Move, x: 230.0, y: 135.0, button: 0, delta: 0.0, key: 0, modifiers: 0, text: "" }
+        let leave = Event { kind: .Leave, x: 0.0, y: 0.0, button: 0, delta: 0.0, key: 0, modifiers: 0, text: "" }
+        let release = Event { kind: .Release, x: 230.0, y: 135.0, button: 0, delta: 0.0, key: 0, modifiers: 0, text: "" }
+        let acts = actions.new()
+        assert !widgets.popup_event(mut w, d, "Media", press, rect, mut acts)
+        assert w.media_dragging && acts.items.len() == 0u64
+        assert !widgets.popup_event(mut w, d, "Media", move_ev, rect, mut acts)
+        assert !widgets.popup_event(mut w, d, "Media", leave, rect, mut acts)
+        assert !w.media_dragging
+        assert !widgets.popup_event(mut w, d, "Media", release, rect, mut acts)
+        assert acts.items.len() == 0u64
+        let press2 = Event { kind: .Press, x: 175.0, y: 135.0, button: 1, delta: 0.0, key: 0, modifiers: 0, text: "" }
+        let move2 = Event { kind: .Move, x: 336.0, y: 135.0, button: 0, delta: 0.0, key: 0, modifiers: 0, text: "" }
+        let release2 = Event { kind: .Release, x: 336.0, y: 135.0, button: 0, delta: 0.0, key: 0, modifiers: 0, text: "" }
+        assert !widgets.popup_event(mut w, d, "Media", press2, rect, mut acts)
+        assert w.media_dragging
+        assert !widgets.popup_event(mut w, d, "Media", move2, rect, mut acts)
+        assert !widgets.popup_event(mut w, d, "Media", release2, rect, mut acts)
+        assert !w.media_dragging
+        assert acts.items.len() == 1u64
+        assert acts.items[0].program == "playerctl"
+        assert acts.items[0].args.len() == 4u64
+        assert acts.items[0].args[0] == "-p" && acts.items[0].args[1] == "firefox.instance42"
+        assert acts.items[0].args[2] == "position" && acts.items[0].args[3] == "180.000"
+        assert w.media_hold_until_ms == 9000i64 + MEDIA_SEEK_HOLD_MS
+        let old = std.mem.take(mut w.player)
+        match move old {
+            .Some(p) => { w.player = .Some(PlayerInfo { can_seek: false, ..p }) }
+            .None => assert false,
+        }
+        let acts_off = actions.new()
+        assert !widgets.popup_event(mut w, d, "Media", press2, rect, mut acts_off)
+        assert !w.media_dragging && acts_off.items.len() == 0u64
+    }
+}
+
+test "media drag freezes selection and holds use elapsed deadlines" {
+    provide { std.sys.Process.Test } {
+        let w = widgets.init(1000i64)
+        seed_test_media(mut w, "firefox.instance42", 180000u64)
+        w.media_dragging = true
+        w.media_next_ms = 0i64
+        w.media_caps_next_ms = 0i64
+        tick_media(mut w, 1000i64, 0i64)
+        match w.player {
+            .Some(p) => assert p.instance == "firefox.instance42" && p.can_go_previous,
+            .None => assert false,
+        }
+        w.media_dragging = false
+        w.media_next_ms = 0i64
+        w.media_caps_next_ms = 50000i64
+        w.media_hold_until_ms = 1300i64
+        tick_media(mut w, 1000i64, 0i64)
+        tick_media(mut w, 1200i64, 200i64)
+        tick_media(mut w, 1299i64, 99i64)
+        match w.player {
+            .Some(p) => assert p.instance == "firefox.instance42",
+            .None => assert false,
+        }
+        assert w.media_hold_until_ms == 1300i64
+        tick_media(mut w, 1300i64, 1i64)
+        assert w.player.is_none() && w.media_hold_until_ms == 0i64
+    }
+}
+
+test "microphone optimistic mute uses elapsed deadline" {
+    provide { std.sys.Fs.Empty, std.sys.Process.Test } {
+        let d = data.init(0i64)
+        let w = widgets.init(1000i64)
+        w.mic_available = true
+        w.mic_muted = false
+        w.last_now_ms = 5000i64
+        let rect = Rect { x: 0.0, y: 0.0, w: 350.0, h: 165.0 }
+        let click = Event { kind: .Press, x: 20.0, y: 130.0, button: 1, delta: 0.0, key: 0, modifiers: 0, text: "" }
+        let acts = actions.new()
+        assert !widgets.popup_event(mut w, d, "Microphone", click, rect, mut acts)
+        assert w.mic_muted && w.mic_hold_until_ms == 5000i64 + MIC_MUTE_HOLD_MS
+        assert acts.items.len() == 1u64 && acts.items[0].program == "pactl"
+        widgets.sync_data(mut w, d)
+        assert w.mic_muted
+        w.last_now_ms = 6999i64
+        widgets.sync_data(mut w, d)
+        assert w.mic_muted
+        w.last_now_ms = 7000i64
+        widgets.sync_data(mut w, d)
+        assert !w.mic_muted
+    }
+}
+
+test "timer notification argv is nonblocking fire-and-forget shape" {
+    let focus = timer_notify_argv(false)
+    assert focus.len() == 3u64
+    assert focus[0] == "notify-send" && focus[1] == "Focus timer"
+    assert focus[2] == "Session complete. Take a five-minute break."
+    let brk = timer_notify_argv(true)
+    assert brk.len() == 3u64 && brk[2] == "Break over. Ready to focus?"
+}

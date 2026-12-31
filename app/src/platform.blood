@@ -1,0 +1,1091 @@
+/// Native Wayland platform: layer-shell bar surfaces, popup/tooltip surfaces, SHM/Cairo buffers,
+/// pointers, keyboard/xkbcommon and wl_output hotplug.
+namespace bloodbar
+
+shareable extern service Xkb {
+    fn xkb_context_new(flags: i32) -> u64 = "xkb_context_new";
+    fn xkb_context_unref(ctx: u64) = "xkb_context_unref";
+    fn xkb_keymap_new_from_buffer_at(ctx: u64, buf: u64, len: u64, format: i32, flags: i32) -> u64 = "xkb_keymap_new_from_buffer";
+    fn xkb_keymap_unref(map: u64) = "xkb_keymap_unref";
+    fn xkb_state_new(keymap: u64) -> u64 = "xkb_state_new";
+    fn xkb_state_unref(state: u64) = "xkb_state_unref";
+    fn xkb_state_update_mask(state: u64, depressed: u32, latched: u32, locked: u32, dep_layout: u32, latched_layout: u32, locked_layout: u32) -> i32 = "xkb_state_update_mask";
+    fn xkb_state_key_get_one_sym(state: u64, key: u32) -> u32 = "xkb_state_key_get_one_sym";
+    fn xkb_state_key_get_utf8(state: u64, key: u32, mut buf: [u8]) -> i32 = "xkb_state_key_get_utf8";
+    fn xkb_state_mod_name_is_active(state: u64, name: std.ffi.CStr, kind: i32) -> i32 = "xkb_state_mod_name_is_active";
+}
+
+pub const ROLE_BAR: u8 = 0
+pub const ROLE_POPUP: u8 = 1
+pub const ROLE_TOOLTIP: u8 = 2
+
+@derive(Copy)
+pub struct ShmBuffer {
+    pub buffer: wayland.client.Buffer
+    pub pixels: u64
+    pub busy: bool
+}
+
+pub struct Surface {
+    pub at: u64
+    pub gen: u64
+    pub wl: wayland.client.Surface
+    pub layer: bloodbar.layer.ZwlrLayerSurfaceV1
+    pub role: u8
+    pub output_at: u64
+    pub width: f64
+    pub height: f64
+    pub scale: f64
+    pub pixel_w: i32
+    pub pixel_h: i32
+    pub stride: i32
+    pub configured: bool
+    pub closed: bool
+    pub buffers: Vec<ShmBuffer>
+    pub map_at: u64
+    pub map_size: u64
+    pub drawing_buf: i64
+    pub draw_surface: u64
+}
+
+pub struct Monitor {
+    pub output: wayland.client.Output
+    pub registry_name: u32
+    pub name: str
+    pub description: str
+    pub scale: f64
+    pub pixel_w: i32
+    pub pixel_h: i32
+    pub transform: i32
+    pub done: bool
+    pub bar_surface: u64
+    pub focused: bool
+}
+
+pub enum PlatformEvent {
+    Pointer { surface: u64, kind: EventKind, x: f64, y: f64, button: u32, delta: f64 },
+    Key { surface: u64, key: u32, mods: u32, text: str },
+    KeyboardEnter { surface: u64 },
+    KeyboardLeave { surface: u64, gen: u64 },
+    Configured { surface: u64 },
+    Closed { surface: u64 },
+    OutputsChanged,
+}
+
+pub struct Platform {
+    pub display: wayland.client.Display
+    pub compositor: wayland.client.Compositor
+    pub shm: wayland.client.Shm
+    pub layer_shell: bloodbar.layer.ZwlrLayerShellV1
+    pub registry: wayland.client.Registry
+    pub seat: Option<wayland.client.Seat>
+    pub pointer: Option<wayland.client.Pointer>
+    pub keyboard: Option<wayland.client.Keyboard>
+    pub monitors: Vec<Monitor>
+    pub surfaces: Vec<Surface>
+    pub events: Vec<PlatformEvent>
+    pub next_gen: u64
+    pub keyboard_gen: u64
+    pub bar_height: f64
+    pub bar_margin: f64
+    pub popup_at: u64
+    pub tooltip_at: u64
+    pub pointer_surface: u64
+    pub pointer_x: f64
+    pub pointer_y: f64
+    pub scroll_steps: f64
+    pub scroll_axis: f64
+    pub scroll_discrete: bool
+    pub keyboard_surface: u64
+    pub xkb_context: u64
+    pub xkb_keymap: u64
+    pub xkb_state: u64
+    pub cursor_theme: wayland.cursor.Theme
+    pub cursor_surface: wayland.client.Surface
+    pub cursor_image: wayland.cursor.Image
+    pub cursor_ready: bool
+    pub running: bool
+    pub active: bool
+}
+
+priv const MIN_COMPOSITOR_VERSION: u32 = 4
+priv const MIN_SHM_VERSION: u32 = 1
+priv const MIN_LAYER_SHELL_VERSION: u32 = 1
+priv const MAX_COMPOSITOR_BIND: u32 = 4
+priv const MAX_SHM_BIND: u32 = 1
+priv const MAX_LAYER_SHELL_BIND: u32 = 4
+priv const MAX_SEAT_BIND: u32 = 5
+priv const MAX_OUTPUT_BIND: u32 = 4
+
+priv fn required_global_version(interface: str) -> u32 {
+    match interface {
+        "wl_compositor" => MIN_COMPOSITOR_VERSION,
+        "wl_shm" => MIN_SHM_VERSION,
+        "zwlr_layer_shell_v1" => MIN_LAYER_SHELL_VERSION,
+        _ => 1u32,
+    }
+}
+
+priv fn global_version_ok(interface: str, version: u32) -> bool {
+    version >= required_global_version(interface)
+}
+
+priv fn capped_version(version: u32, max_version: u32) -> u32 {
+    if version > max_version { max_version } else { version }
+}
+
+priv fn output_fallback_name(registry_name: u32) -> str {
+    "output-${registry_name}"
+}
+
+priv fn output_name_or_fallback(registry_name: u32, advertised: str) -> str {
+    if advertised.is_empty() { output_fallback_name(registry_name) } else { advertised.clone() }
+}
+
+priv fn output_has_done(version: u32) -> bool {
+    version >= 2u32
+}
+
+priv fn popup_keyboard_interactivity(layer_version: u32) -> u32 {
+    if layer_version >= bloodbar.layer.ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND_SINCE_VERSION {
+        bloodbar.layer.ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND
+    } else {
+        // layer-shell < 4 has no on-demand mode; exclusive is the only keyboard-capable fallback.
+        bloodbar.layer.ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE
+    }
+}
+
+pub fn platform.init(height: f64, margin: f64) -> Platform needs { wayland.Native, wayland.cursor.Requests, Xkb, UiC, std.sys.Env, std.sys.Fs } fails { std.NotFound } {
+    let display = wayland.client.Display.connect()
+    if display.is_null() { fail std.NotFound {} }
+    let registry = display.get_registry()
+    if registry.proxy.is_null() {
+        display.disconnect()
+        fail std.NotFound {}
+    }
+
+    // First pass: collect globals and advertised versions before binding anything.
+    let compositor_name: u32 = 0
+    let compositor_version: u32 = 0
+    let shm_name: u32 = 0
+    let shm_version: u32 = 0
+    let layer_name: u32 = 0
+    let layer_version: u32 = 0
+    let seat_name: u32 = 0
+    let seat_version: u32 = 0
+    let output_names: Vec<(u32, u32)> = []
+    let done = display.sync()
+    if done.proxy.is_null() {
+        registry.destroy()
+        display.disconnect()
+        fail std.NotFound {}
+    }
+    while display.next_event() is .Some(event) {
+        if event.proxy == done.proxy { break }
+        if wayland.client.RegistryEvent.of(event) is .Some(.Global { name, interface, version }) {
+            match interface {
+                "wl_compositor" => { compositor_name = name; compositor_version = version },
+                "wl_shm" => { shm_name = name; shm_version = version },
+                "zwlr_layer_shell_v1" => { layer_name = name; layer_version = version },
+                "wl_seat" => { seat_name = name; seat_version = version },
+                "wl_output" => { output_names.push((name, version)) },
+                _ => {},
+            }
+        } else {
+            event.close_fds()
+        }
+    }
+    done.destroy()
+    if display.error() != 0 ||
+       compositor_name == 0 || !global_version_ok("wl_compositor", compositor_version) ||
+       shm_name == 0 || !global_version_ok("wl_shm", shm_version) ||
+       layer_name == 0 || !global_version_ok("zwlr_layer_shell_v1", layer_version) {
+        registry.destroy()
+        display.disconnect()
+        fail std.NotFound {}
+    }
+
+    let p = Platform {
+        display,
+        compositor: wayland.client.Compositor { proxy: wayland.client.Proxy { at: 0 } },
+        shm: wayland.client.Shm { proxy: wayland.client.Proxy { at: 0 } },
+        layer_shell: bloodbar.layer.ZwlrLayerShellV1 { proxy: wayland.client.Proxy { at: 0 } },
+        registry,
+        seat: .None,
+        pointer: .None,
+        keyboard: .None,
+        monitors: [],
+        surfaces: [],
+        events: [],
+        next_gen: 1,
+        keyboard_gen: 0,
+        bar_height: height,
+        bar_margin: margin,
+        popup_at: 0,
+        tooltip_at: 0,
+        pointer_surface: 0,
+        pointer_x: 0.0,
+        pointer_y: 0.0,
+        scroll_steps: 0.0,
+        scroll_axis: 0.0,
+        scroll_discrete: false,
+        keyboard_surface: 0,
+        xkb_context: 0,
+        xkb_keymap: 0,
+        xkb_state: 0,
+        cursor_theme: wayland.cursor.Theme { at: 0 },
+        cursor_surface: wayland.client.Surface { proxy: wayland.client.Proxy { at: 0 } },
+        cursor_image: wayland.cursor.Image { at: 0 },
+        cursor_ready: false,
+        running: true,
+        active: true,
+    }
+    p.xkb_context = Xkb.xkb_context_new(0)
+    p.compositor = wayland.client.Compositor.bind(p.registry, compositor_name, capped_version(compositor_version, MAX_COMPOSITOR_BIND))
+    p.shm = wayland.client.Shm.bind(p.registry, shm_name, capped_version(shm_version, MAX_SHM_BIND))
+    p.layer_shell = bloodbar.layer.ZwlrLayerShellV1.bind(p.registry, layer_name, capped_version(layer_version, MAX_LAYER_SHELL_BIND))
+    if p.compositor.proxy.is_null() || p.shm.proxy.is_null() || p.layer_shell.proxy.is_null() {
+        p.release_xkb()
+        p.release_globals()
+        p.display.disconnect()
+        fail std.NotFound {}
+    }
+    if seat_name != 0 && seat_version >= MIN_SHM_VERSION {
+        p.seat = .Some(wayland.client.Seat.bind(p.registry, seat_name, capped_version(seat_version, MAX_SEAT_BIND)))
+    }
+    for entry in output_names {
+        let (name, version) = entry
+        if version < MIN_SHM_VERSION { continue }
+        let output = wayland.client.Output.bind(p.registry, name, capped_version(version, MAX_OUTPUT_BIND))
+        if output.proxy.is_null() { continue }
+        p.monitors.push(Monitor {
+            output,
+            registry_name: name,
+            name: output_fallback_name(name),
+            description: "",
+            scale: 1.0,
+            pixel_w: 0,
+            pixel_h: 0,
+            transform: 0,
+            done: false,
+            bar_surface: 0,
+            focused: false,
+        })
+    }
+
+    // Cursor theme: only after required globals and versions are validated and bound.
+    let cursor_name = std.sys.Env.var("XCURSOR_THEME") ?? "default"
+    let cursor_size = std.num.parse_u64(std.sys.Env.var("XCURSOR_SIZE") ?? "") ?? 24
+    let theme = wayland.cursor.Theme.load(cursor_name, cursor_size.to_i32(), p.shm)
+    if !theme.is_null() {
+        let cursor = theme.cursor("left_ptr")
+        if !cursor.is_null() {
+            p.cursor_theme = theme
+            p.cursor_image = cursor.image(0)
+            let surf = p.compositor.create_surface()
+            if !surf.proxy.is_null() {
+                surf.attach(.Some(p.cursor_image.buffer()), 0, 0)
+                surf.commit()
+                p.cursor_surface = surf
+                p.cursor_ready = true
+            } else {
+                theme.destroy()
+                p.cursor_theme = wayland.cursor.Theme { at: 0 }
+                p.cursor_image = wayland.cursor.Image { at: 0 }
+            }
+        } else {
+            theme.destroy()
+        }
+    }
+
+    // Second pass: output/seat events, then create bar surfaces on output Done.
+    let done2 = display.sync()
+    if done2.proxy.is_null() {
+        p.release_cursor()
+        p.release_xkb()
+        p.release_globals()
+        p.display.disconnect()
+        fail std.NotFound {}
+    }
+    while display.next_event() is .Some(event) {
+        let is_done = event.proxy == done2.proxy
+        p.handle_event(event)
+        if is_done { break }
+    }
+    done2.destroy()
+    // wl_output < 2 has no Done event; complete those outputs after the roundtrip.
+    for i in 0..p.monitors.len() {
+        if p.monitors[i].bar_surface == 0 {
+            p.complete_output(i)
+        }
+    }
+    p
+}
+
+priv fn Platform.release_xkb(mut p: Platform) needs { Xkb } {
+    if p.xkb_state != 0 { Xkb.xkb_state_unref(p.xkb_state); p.xkb_state = 0 }
+    if p.xkb_keymap != 0 { Xkb.xkb_keymap_unref(p.xkb_keymap); p.xkb_keymap = 0 }
+    if p.xkb_context != 0 { Xkb.xkb_context_unref(p.xkb_context); p.xkb_context = 0 }
+}
+
+priv fn Platform.release_cursor(mut p: Platform) needs { wayland.Native, wayland.cursor.Requests } {
+    if !p.cursor_surface.proxy.is_null() {
+        p.cursor_surface.destroy()
+        p.cursor_surface = wayland.client.Surface { proxy: wayland.client.Proxy { at: 0 } }
+    }
+    p.cursor_ready = false
+    if !p.cursor_theme.is_null() {
+        p.cursor_theme.destroy()
+        p.cursor_theme = wayland.cursor.Theme { at: 0 }
+    }
+    p.cursor_image = wayland.cursor.Image { at: 0 }
+}
+
+priv fn Platform.release_globals(mut p: Platform) needs { wayland.Native } {
+    p.popup_at = 0
+    p.tooltip_at = 0
+    p.pointer_surface = 0
+    p.keyboard_surface = 0
+    p.keyboard_gen = 0
+    if p.pointer is .Some(pointer) {
+        if !pointer.proxy.is_null() {
+            if pointer.proxy.version() >= 3 { wayland.client.Pointer.release(pointer) }
+            else { wayland.client.Pointer.destroy(pointer) }
+        }
+        p.pointer = .None
+    }
+    if p.keyboard is .Some(keyboard) {
+        if !keyboard.proxy.is_null() {
+            if keyboard.proxy.version() >= 3 { wayland.client.Keyboard.release(keyboard) }
+            else { wayland.client.Keyboard.destroy(keyboard) }
+        }
+        p.keyboard = .None
+    }
+    if p.seat is .Some(seat) {
+        if !seat.proxy.is_null() {
+            if seat.proxy.version() >= 5 { wayland.client.Seat.release(seat) }
+            else { wayland.client.Seat.destroy(seat) }
+        }
+        p.seat = .None
+    }
+    for mi in 0..p.monitors.len() {
+        let output = p.monitors[mi].output
+        if !output.proxy.is_null() {
+            if output.proxy.version() >= 3 { wayland.client.Output.release(output) }
+            else { wayland.client.Output.destroy(output) }
+        }
+    }
+    p.monitors.clear()
+    if !p.layer_shell.proxy.is_null() {
+        if p.layer_shell.proxy.version() >= 3 { p.layer_shell.destroy() }
+        else { p.layer_shell.proxy.destroy() }
+        p.layer_shell = bloodbar.layer.ZwlrLayerShellV1 { proxy: wayland.client.Proxy { at: 0 } }
+    }
+    if !p.compositor.proxy.is_null() {
+        if p.compositor.proxy.version() >= 7 { p.compositor.release() }
+        else { p.compositor.destroy() }
+        p.compositor = wayland.client.Compositor { proxy: wayland.client.Proxy { at: 0 } }
+    }
+    if !p.shm.proxy.is_null() {
+        if p.shm.proxy.version() >= 2 { p.shm.release() }
+        else { p.shm.destroy() }
+        p.shm = wayland.client.Shm { proxy: wayland.client.Proxy { at: 0 } }
+    }
+    if !p.registry.proxy.is_null() {
+        p.registry.destroy()
+        p.registry = wayland.client.Registry { proxy: wayland.client.Proxy { at: 0 } }
+    }
+}
+
+pub fn platform.finish(mut p: Platform) needs { wayland.Native, wayland.cursor.Requests, Xkb, UiC } {
+    while p.surfaces.len() > 0 {
+        let at = p.surfaces[0].at
+        p.destroy_surface_only(at)
+    }
+    p.release_cursor()
+    p.release_xkb()
+    p.release_globals()
+    if !p.display.is_null() { p.display.disconnect() }
+}
+
+priv fn Platform.mon_index(p: Platform, output_at: u64) -> i64 {
+    for i in 0..p.monitors.len() {
+        if p.monitors[i].output.proxy.at == output_at { return i.to_i64() }
+    }
+    -1
+}
+
+priv fn Platform.surf_index(p: Platform, surface_at: u64) -> i64 {
+    for i in 0..p.surfaces.len() {
+        if p.surfaces[i].at == surface_at { return i.to_i64() }
+    }
+    -1
+}
+
+priv fn Platform.layer_index(p: Platform, layer_at: u64) -> i64 {
+    for i in 0..p.surfaces.len() {
+        if p.surfaces[i].layer.proxy.at == layer_at { return i.to_i64() }
+    }
+    -1
+}
+
+pub fn platform.monitor_name_for_surface(p: Platform, surface_at: u64) -> str {
+    let si = p.surf_index(surface_at)
+    if si < 0 { return "" }
+    let out_at = p.surfaces[si.to_u64()].output_at
+    let mi = p.mon_index(out_at)
+    if mi < 0 { return "" }
+    p.monitors[mi.to_u64()].name.clone()
+}
+
+pub fn platform.bar_surfaces(p: Platform) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    for m in p.monitors {
+        if m.bar_surface != 0 { out.push((m.bar_surface, m.name.clone())) }
+    }
+    out
+}
+
+pub fn platform.surface_configured(p: Platform, at: u64) -> bool {
+    let si = p.surf_index(at)
+    if si < 0 { return false }
+    p.surfaces[si.to_u64()].configured
+}
+
+pub fn platform.surface_size(p: Platform, at: u64) -> Size {
+    let si = p.surf_index(at)
+    if si < 0 { return Size { w: 0.0, h: 0.0 } }
+    Size { w: p.surfaces[si.to_u64()].width, h: p.surfaces[si.to_u64()].height }
+}
+
+pub fn platform.surface_gen(p: Platform, at: u64) -> u64 {
+    let si = p.surf_index(at)
+    if si < 0 { return 0 }
+    p.surfaces[si.to_u64()].gen
+}
+
+pub fn platform.surface_ready(p: Platform, at: u64) -> bool {
+    let si = p.surf_index(at)
+    if si < 0 { return false }
+    let s = p.surfaces[si.to_u64()]
+    s.configured && !s.closed && s.buffers.len() == 2 && s.pixel_w > 0 && s.pixel_h > 0
+}
+
+pub fn platform.output_at_for_surface(p: Platform, at: u64) -> u64 {
+    let si = p.surf_index(at)
+    if si < 0 { return 0 }
+    p.surfaces[si.to_u64()].output_at
+}
+
+pub fn platform.output_size(p: Platform, output_at: u64) -> Size {
+    let mi = p.mon_index(output_at)
+    if mi < 0 { return Size { w: 0.0, h: 0.0 } }
+    let m = p.monitors[mi.to_u64()]
+    let (w, h) = if m.transform == 1 || m.transform == 3 || m.transform == 5 || m.transform == 7 {
+        (m.pixel_h, m.pixel_w)
+    } else {
+        (m.pixel_w, m.pixel_h)
+    }
+    Size { w: w.to_f64() / m.scale, h: h.to_f64() / m.scale }
+}
+
+pub fn platform.set_active(mut p: Platform, active: bool) {
+    p.active = active
+}
+
+priv fn Platform.complete_output(mut p: Platform, idx: u64) needs { wayland.Native } {
+    if idx >= p.monitors.len() { return }
+    p.monitors[idx].done = true
+    if p.monitors[idx].bar_surface == 0 {
+        p.create_bar(idx)
+    }
+    p.events.push(.OutputsChanged)
+}
+
+priv fn Platform.create_bar(mut p: Platform, index: u64) needs { wayland.Native } {
+    if p.surfaces.len() > 128 { return }
+    if index >= p.monitors.len() { return }
+    let output = p.monitors[index].output
+    if p.monitors[index].bar_surface != 0 { return }
+    let wl = p.compositor.create_surface()
+    let gen = p.next_gen
+    p.next_gen += 1
+    let layer = p.layer_shell.get_layer_surface(wl, .Some(output), bloodbar.layer.ZWLR_LAYER_SHELL_V1_LAYER_TOP, "bloodbar")
+    layer.set_size(0, p.bar_height.to_u32())
+    layer.set_anchor(bloodbar.layer.ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | bloodbar.layer.ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | bloodbar.layer.ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT)
+    layer.set_exclusive_zone(p.bar_height.to_i32())
+    layer.set_margin(p.bar_margin.to_i32(), p.bar_margin.to_i32(), 0, p.bar_margin.to_i32())
+    layer.set_keyboard_interactivity(bloodbar.layer.ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE)
+    wl.commit()
+    let scale = p.monitors[index].scale
+    let surf = Surface {
+        at: wl.proxy.at,
+        gen,
+        wl,
+        layer,
+        role: ROLE_BAR,
+        output_at: output.proxy.at,
+        width: 0.0,
+        height: p.bar_height,
+        scale,
+        pixel_w: 0,
+        pixel_h: 0,
+        stride: 0,
+        configured: false,
+        closed: false,
+        buffers: [],
+        map_at: 0,
+        map_size: 0,
+        drawing_buf: -1,
+        draw_surface: 0,
+    }
+    p.surfaces.push(surf)
+    p.monitors[index].bar_surface = wl.proxy.at
+}
+
+pub fn platform.create_popup(mut p: Platform, output_at: u64, x: f64, y: f64, w: f64, h: f64) -> u64 needs { wayland.Native, UiC } {
+    let mi = p.mon_index(output_at)
+    if mi < 0 { return 0 }
+    if p.popup_at != 0 { p.destroy_surface_only(p.popup_at); p.popup_at = 0 }
+    let out = p.monitors[mi.to_u64()].output
+    let wl = p.compositor.create_surface()
+    let gen = p.next_gen
+    p.next_gen += 1
+    let layer = p.layer_shell.get_layer_surface(wl, .Some(out), bloodbar.layer.ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "bloodbar-popup")
+    let wi = if w < 1.0 { 1 } else { w.to_i32() }
+    let hi = if h < 1.0 { 1 } else { h.to_i32() }
+    layer.set_size(wi.to_u32(), hi.to_u32())
+    layer.set_anchor(bloodbar.layer.ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | bloodbar.layer.ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT)
+    layer.set_exclusive_zone(-1)
+    layer.set_margin(y.to_i32(), 0, 0, x.to_i32())
+    layer.set_keyboard_interactivity(popup_keyboard_interactivity(p.layer_shell.proxy.version()))
+    wl.commit()
+    let surf = Surface {
+        at: wl.proxy.at,
+        gen,
+        wl,
+        layer,
+        role: ROLE_POPUP,
+        output_at: output_at,
+        width: w,
+        height: h,
+        scale: p.monitors[mi.to_u64()].scale,
+        pixel_w: 0,
+        pixel_h: 0,
+        stride: 0,
+        configured: false,
+        closed: false,
+        buffers: [],
+        map_at: 0,
+        map_size: 0,
+        drawing_buf: -1,
+        draw_surface: 0,
+    }
+    p.surfaces.push(surf)
+    p.popup_at = wl.proxy.at
+    wl.proxy.at
+}
+
+pub fn platform.create_tooltip(mut p: Platform, output_at: u64, x: f64, y: f64, w: f64, h: f64) -> u64 needs { wayland.Native, UiC } {
+    let mi = p.mon_index(output_at)
+    if mi < 0 { return 0 }
+    if p.tooltip_at != 0 { p.destroy_surface_only(p.tooltip_at); p.tooltip_at = 0 }
+    let out = p.monitors[mi.to_u64()].output
+    let wl = p.compositor.create_surface()
+    let gen = p.next_gen
+    p.next_gen += 1
+    let layer = p.layer_shell.get_layer_surface(wl, .Some(out), bloodbar.layer.ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "bloodbar-tooltip")
+    let wi = if w < 1.0 { 1 } else { w.to_i32() }
+    let hi = if h < 1.0 { 1 } else { h.to_i32() }
+    layer.set_size(wi.to_u32(), hi.to_u32())
+    layer.set_anchor(bloodbar.layer.ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | bloodbar.layer.ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT)
+    layer.set_exclusive_zone(-1)
+    layer.set_margin(y.to_i32(), 0, 0, x.to_i32())
+    layer.set_keyboard_interactivity(bloodbar.layer.ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE)
+    wl.commit()
+    let surf = Surface {
+        at: wl.proxy.at,
+        gen,
+        wl,
+        layer,
+        role: ROLE_TOOLTIP,
+        output_at,
+        width: w,
+        height: h,
+        scale: p.monitors[mi.to_u64()].scale,
+        pixel_w: 0,
+        pixel_h: 0,
+        stride: 0,
+        configured: false,
+        closed: false,
+        buffers: [],
+        map_at: 0,
+        map_size: 0,
+        drawing_buf: -1,
+        draw_surface: 0,
+    }
+    p.surfaces.push(surf)
+    p.tooltip_at = wl.proxy.at
+    wl.proxy.at
+}
+
+pub fn platform.destroy_popup(mut p: Platform) needs { wayland.Native, UiC } {
+    if p.popup_at != 0 {
+        p.destroy_surface_only(p.popup_at)
+        p.popup_at = 0
+    }
+}
+
+pub fn platform.destroy_tooltip(mut p: Platform) needs { wayland.Native, UiC } {
+    if p.tooltip_at != 0 {
+        p.destroy_surface_only(p.tooltip_at)
+        p.tooltip_at = 0
+    }
+}
+
+priv fn Platform.remove_monitor_at(mut p: Platform, idx: u64) needs { wayland.Native, UiC } {
+    if idx >= p.monitors.len() { return }
+    let out_at = p.monitors[idx].output.proxy.at
+    let i = p.surfaces.len()
+    while i > 0 {
+        i -= 1
+        if i < p.surfaces.len() && p.surfaces[i].output_at == out_at {
+            let sat = p.surfaces[i].at
+            p.destroy_surface_only(sat)
+            p.events.push(.Closed { surface: sat })
+        }
+    }
+    let output = p.monitors[idx].output
+    if !output.proxy.is_null() {
+        if output.proxy.version() >= 3 { wayland.client.Output.release(output) }
+        else { wayland.client.Output.destroy(output) }
+    }
+    let _ = p.monitors.try_remove(idx)
+    p.events.push(.OutputsChanged)
+}
+
+priv fn Platform.remove_monitor_by_registry(mut p: Platform, registry_name: u32) needs { wayland.Native, UiC } {
+    for i in 0..p.monitors.len() {
+        if p.monitors[i].registry_name == registry_name {
+            p.remove_monitor_at(i)
+            return
+        }
+    }
+}
+
+priv fn Platform.destroy_surface_only(mut p: Platform, at: u64) needs { wayland.Native, UiC } {
+    let si = p.surf_index(at)
+    if si < 0 { return }
+    let i = si.to_u64()
+    if p.popup_at == at { p.popup_at = 0 }
+    if p.tooltip_at == at { p.tooltip_at = 0 }
+    if p.pointer_surface == at { p.pointer_surface = 0 }
+    if p.keyboard_surface == at { p.keyboard_surface = 0; p.keyboard_gen = 0 }
+    for mi in 0..p.monitors.len() {
+        if p.monitors[mi].bar_surface == at { p.monitors[mi].bar_surface = 0 }
+    }
+    for b in mut p.surfaces[i].buffers {
+        if !b.buffer.proxy.is_null() { b.buffer.destroy() }
+    }
+    p.surfaces[i].buffers.clear()
+    if p.surfaces[i].map_at != 0 {
+        let _ = wayland.C.munmap(p.surfaces[i].map_at, p.surfaces[i].map_size)
+        p.surfaces[i].map_at = 0
+        p.surfaces[i].map_size = 0
+    }
+    if p.surfaces[i].draw_surface != 0 {
+        ui.surface_destroy(p.surfaces[i].draw_surface)
+        p.surfaces[i].draw_surface = 0
+    }
+    p.surfaces[i].closed = true
+    if !p.surfaces[i].layer.proxy.is_null() { p.surfaces[i].layer.destroy() }
+    if !p.surfaces[i].wl.proxy.is_null() { p.surfaces[i].wl.destroy() }
+    let _ = p.surfaces.try_remove(i)
+}
+
+/// Reconfigures bar surfaces after a theme/config change.
+pub fn platform.configure_bars(mut p: Platform, height: f64, margin: f64) needs { wayland.Native } {
+    if height == p.bar_height && margin == p.bar_margin { return }
+    p.bar_height = height
+    p.bar_margin = margin
+    for i in 0..p.surfaces.len() {
+        if p.surfaces[i].role == ROLE_BAR {
+            let s = p.surfaces[i]
+            s.layer.set_size(0, height.to_u32())
+            s.layer.set_exclusive_zone(height.to_i32())
+            s.layer.set_margin(margin.to_i32(), margin.to_i32(), 0, margin.to_i32())
+            s.wl.commit()
+            p.surfaces[i].configured = false
+        }
+    }
+}
+
+priv fn Platform.allocate_buffers(mut p: Platform, index: u64, logical_w: f64, logical_h: f64) -> bool needs { wayland.Native } {
+    let s = p.surfaces[index]
+    let scale = if s.scale < 1.0 { 1.0 } else { s.scale }
+    let pw: i32 = if logical_w <= 0.0 { 1 } else { (logical_w * scale).to_i32() }
+    let ph: i32 = if logical_h <= 0.5 { 1 } else { (logical_h * scale).to_i32() }
+    let stride = pw * 4
+    let frame = stride * ph
+    let total = frame * 2
+    if total <= 0 { return false }
+    // Replace old buffers.
+    for b in mut p.surfaces[index].buffers { b.buffer.destroy() }
+    p.surfaces[index].buffers.clear()
+    if p.surfaces[index].map_at != 0 {
+        let _ = wayland.C.munmap(p.surfaces[index].map_at, p.surfaces[index].map_size)
+        p.surfaces[index].map_at = 0
+    }
+    let fd = wayland.C.memfd_create(c"bloodbar-shm", 1)
+    if fd < 0 { return false }
+    defer { let _ = wayland.C.close(fd) }
+    if wayland.C.ftruncate(fd, total.to_i64()) != 0 { return false }
+    let at = wayland.C.mmap(0, total.to_u64(), wayland.PROT_READ_WRITE, wayland.MAP_SHARED, fd, 0)
+    if at == wayland.MAP_FAILED { return false }
+    let pool = p.shm.create_pool(fd, total)
+    if pool.proxy.is_null() {
+        let _ = wayland.C.munmap(at, total.to_u64())
+        return false
+    }
+    defer pool.destroy()
+    let b0 = pool.create_buffer(0, pw, ph, stride, wayland.client.SHM_FORMAT_ARGB8888)
+    if b0.proxy.is_null() {
+        let _ = wayland.C.munmap(at, total.to_u64())
+        return false
+    }
+    let b1 = pool.create_buffer(frame, pw, ph, stride, wayland.client.SHM_FORMAT_ARGB8888)
+    if b1.proxy.is_null() {
+        b0.destroy()
+        let _ = wayland.C.munmap(at, total.to_u64())
+        return false
+    }
+    let bufs: Vec<ShmBuffer> = [
+        ShmBuffer { buffer: b0, pixels: at, busy: false },
+        ShmBuffer { buffer: b1, pixels: at + frame.to_u64(), busy: false },
+    ]
+    p.surfaces[index].buffers = bufs
+    p.surfaces[index].map_at = at
+    p.surfaces[index].map_size = total.to_u64()
+    p.surfaces[index].pixel_w = pw
+    p.surfaces[index].pixel_h = ph
+    p.surfaces[index].stride = stride
+    p.surfaces[index].scale = scale
+    true
+}
+
+/// Starts drawing into a free SHM buffer. Returns None if no buffer is free.
+pub fn platform.begin_frame(mut p: Platform, surface_at: u64) -> Option<Painter> needs { wayland.Native, UiC } {
+    let si = p.surf_index(surface_at)
+    if si < 0 { return .None }
+    let i = si.to_u64()
+    if !p.surfaces[i].configured || p.surfaces[i].pixel_w <= 0 { return .None }
+    let chosen: i64 = -1
+    for bi in 0..p.surfaces[i].buffers.len() {
+        if !p.surfaces[i].buffers[bi].busy { chosen = bi.to_i64(); break }
+    }
+    if chosen < 0 { return .None }
+    let b = p.surfaces[i].buffers[chosen.to_u64()]
+    let surf = ui.surface_new(b.pixels, p.surfaces[i].pixel_w, p.surfaces[i].pixel_h, p.surfaces[i].stride)
+    if surf == 0 { return .None }
+    let painter = ui.painter_new(surf, p.surfaces[i].scale)
+    p.surfaces[i].drawing_buf = chosen
+    p.surfaces[i].draw_surface = surf
+    .Some(painter)
+}
+
+pub fn platform.end_frame(mut p: Platform, surface_at: u64, painter: Painter) needs { wayland.Native, UiC } {
+    let si = p.surf_index(surface_at)
+    if si < 0 { return }
+    let i = si.to_u64()
+    if p.surfaces[i].drawing_buf < 0 { return }
+    let bi = p.surfaces[i].drawing_buf.to_u64()
+    let surf = p.surfaces[i].draw_surface
+    ui.surface_flush(surf)
+    ui.painter_destroy(painter)
+    ui.surface_destroy(surf)
+    p.surfaces[i].draw_surface = 0
+    p.surfaces[i].drawing_buf = -1
+    let buf = p.surfaces[i].buffers[bi]
+    buf.busy = true
+    p.surfaces[i].buffers[bi].busy = true
+    p.surfaces[i].wl.set_buffer_scale(p.surfaces[i].scale.to_i32())
+    p.surfaces[i].wl.attach(.Some(buf.buffer), 0, 0)
+    p.surfaces[i].wl.damage_buffer(0, 0, p.surfaces[i].pixel_w, p.surfaces[i].pixel_h)
+    p.surfaces[i].wl.commit()
+}
+
+/// Processes one event, blocking up to timeout_ms when idle, then drains queued events.
+pub fn platform.pump(mut p: Platform, timeout_ms: i32) -> Vec<PlatformEvent> needs { wayland.Native, Xkb, UiC } {
+    let first = p.display.next_event(timeout_ms)
+    if first is .Some(event) { p.handle_event(event) }
+    // Drain what is ready without blocking.
+    let count: u64 = 0
+    while count < 128 && p.display.next_event(0) is .Some(event) {
+        p.handle_event(event)
+        count += 1
+    }
+    if p.display.error() != 0 { p.running = false }
+    p.take_events()
+}
+
+pub fn Platform.take_events(mut p: Platform) -> Vec<PlatformEvent> {
+    let out: Vec<PlatformEvent> = []
+    while p.events.len() > 0 {
+        if p.events.try_remove(0) is .Some(e) { out.push(e) }
+    }
+    out
+}
+
+priv fn Platform.handle_event(mut p: Platform, event: wayland.client.Event) needs { wayland.Native, Xkb, UiC } {
+    let at = event.proxy.at
+    if wayland.client.RegistryEvent.of(event) is .Some(reg) {
+        match reg {
+            .Global { name, interface, version } => {
+                if interface == "wl_output" && version >= 1 {
+                    let output = wayland.client.Output.bind(p.registry, name, capped_version(version, MAX_OUTPUT_BIND))
+                    if !output.proxy.is_null() {
+                        p.monitors.push(Monitor {
+                            output, registry_name: name, name: output_fallback_name(name), description: "", scale: 1.0, pixel_w: 0, pixel_h: 0,
+                            transform: 0, done: false, bar_surface: 0, focused: false,
+                        })
+                        let idx = p.monitors.len() - 1u64
+                        if !output_has_done(version) {
+                            p.complete_output(idx)
+                        }
+                    }
+                }
+            },
+            .GlobalRemove { name } => {
+                p.remove_monitor_by_registry(name)
+            },
+        }
+        return
+    }
+    if wayland.client.OutputEvent.of(event) is .Some(oe) {
+        let mi = p.mon_index(at)
+        if mi >= 0 {
+            let idx = mi.to_u64()
+            match oe {
+                .Geometry { transform, .. } => { p.monitors[idx].transform = transform },
+                .Mode { flags, width, height, .. } => {
+                    if flags & wayland.client.OUTPUT_MODE_CURRENT != 0 {
+                        p.monitors[idx].pixel_w = width
+                        p.monitors[idx].pixel_h = height
+                    }
+                },
+                .Scale { factor } => {
+                    if factor > 0 {
+                        let new_scale = factor.to_f64()
+                        if p.monitors[idx].scale != new_scale {
+                            p.monitors[idx].scale = new_scale
+                            let out_at = p.monitors[idx].output.proxy.at
+                            for si in 0..p.surfaces.len() {
+                                if p.surfaces[si].output_at == out_at {
+                                    p.surfaces[si].scale = new_scale
+                                    let configured = p.surfaces[si].configured
+                                    let lw = p.surfaces[si].width
+                                    let lh = p.surfaces[si].height
+                                    if configured && lw > 0.0 && lh > 0.0 {
+                                        let _ = p.allocate_buffers(si, lw, lh)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                .Name { name } => { p.monitors[idx].name = output_name_or_fallback(p.monitors[idx].registry_name, name) },
+                .Description { description } => { p.monitors[idx].description = description.clone() },
+                .Done => {
+                    p.complete_output(idx)
+                },
+            }
+        }
+        return
+    }
+    if wayland.client.SeatEvent.of(event) is .Some(se) {
+        if se is .Capabilities { capabilities } {
+            if capabilities & wayland.client.SEAT_CAPABILITY_POINTER != 0 && p.pointer is .None {
+                if p.seat is .Some(seat) { p.pointer = .Some(seat.get_pointer()) }
+            }
+            if capabilities & wayland.client.SEAT_CAPABILITY_KEYBOARD != 0 && p.keyboard is .None {
+                if p.seat is .Some(seat) { p.keyboard = .Some(seat.get_keyboard()) }
+            }
+        }
+        return
+    }
+    if wayland.client.PointerEvent.of(event) is .Some(pe) {
+        p.handle_pointer(pe)
+        return
+    }
+    if wayland.client.KeyboardEvent.of(event) is .Some(ke) {
+        p.handle_keyboard(ke)
+        return
+    }
+    if bloodbar.layer.ZwlrLayerSurfaceV1Event.of(event) is .Some(le) {
+        match le {
+            .Configure { serial, width, height } => {
+                let si = p.layer_index(at)
+                if si >= 0 {
+                    let i = si.to_u64()
+                    p.surfaces[i].layer.ack_configure(serial)
+                    let s = p.surfaces[i]
+                    let logical_w = if width > 0 { width.to_f64() } else if s.role == ROLE_BAR {
+                        let out_sz = platform.output_size(p, s.output_at)
+                        out_sz.w - 2.0 * p.bar_margin
+                    } else { s.width }
+                    let logical_h = if height > 0 { height.to_f64() } else { s.height }
+                    if p.surfaces[i].width != logical_w || p.surfaces[i].height != logical_h || p.surfaces[i].buffers.len() != 2 || p.surfaces[i].pixel_w == 0 {
+                        p.surfaces[i].width = logical_w
+                        p.surfaces[i].height = logical_h
+                        let _ = p.allocate_buffers(i, logical_w, logical_h)
+                    }
+                    p.surfaces[i].configured = true
+                    p.events.push(.Configured { surface: p.surfaces[i].at })
+                }
+            },
+            .Closed => {
+                let si = p.layer_index(at)
+                if si >= 0 {
+                    let sat = p.surfaces[si.to_u64()].at
+                    p.destroy_surface_only(sat)
+                    p.events.push(.Closed { surface: sat })
+                }
+            },
+        }
+        return
+    }
+    if wayland.client.BufferEvent.of(event) is .Some(.Release) {
+        for si in 0..p.surfaces.len() {
+            for b in mut p.surfaces[si].buffers {
+                if b.buffer.proxy.at == at { b.busy = false }
+            }
+        }
+        return
+    }
+    if wayland.client.SurfaceEvent.of(event) is .Some(_) { return }
+    // Unknown events may carry fds.
+    event.close_fds()
+}
+
+priv fn Platform.handle_pointer(mut p: Platform, pe: wayland.client.PointerEvent) needs { wayland.Native } {
+    match pe {
+        .Enter { serial, surface, surface_x, surface_y } => {
+            let sx = surface_x.to_f64()
+            let sy = surface_y.to_f64()
+            let sat = if surface is .Some(s) { s.proxy.at } else { 0 }
+            p.pointer_surface = sat
+            p.pointer_x = sx
+            p.pointer_y = sy
+            if p.pointer is .Some(pointer) && p.cursor_ready {
+                pointer.set_cursor(serial, .Some(p.cursor_surface), p.cursor_image.hotspot_x().to_i32(), p.cursor_image.hotspot_y().to_i32())
+            }
+            p.events.push(.Pointer { surface: sat, kind: .Move, x: sx, y: sy, button: 0, delta: 0.0 })
+        },
+        .Leave { surface, .. } => {
+            let sat = if surface is .Some(s) { s.proxy.at } else { p.pointer_surface }
+            p.pointer_surface = 0
+            p.events.push(.Pointer { surface: sat, kind: .Leave, x: 0.0, y: 0.0, button: 0, delta: 0.0 })
+        },
+        .Motion { surface_x, surface_y, .. } => {
+            p.pointer_x = surface_x.to_f64()
+            p.pointer_y = surface_y.to_f64()
+            p.events.push(.Pointer { surface: p.pointer_surface, kind: .Move, x: p.pointer_x, y: p.pointer_y, button: 0, delta: 0.0 })
+        },
+        .Button { button, state, .. } => {
+            let b: u32 = match button {
+                272 => 1,
+                274 => 2,
+                273 => 3,
+                _ => 0,
+            }
+            if b != 0 {
+                let kind: EventKind = if state == wayland.client.POINTER_BUTTON_STATE_PRESSED { .Press } else { .Release }
+                p.events.push(.Pointer { surface: p.pointer_surface, kind, x: p.pointer_x, y: p.pointer_y, button: b, delta: 0.0 })
+            }
+        },
+        .Axis { axis, value, .. } => {
+            if axis == wayland.client.POINTER_AXIS_VERTICAL_SCROLL {
+                p.scroll_axis += -value.to_f64() / 10.0
+            }
+        },
+        .AxisDiscrete { axis, discrete, .. } => {
+            if axis == wayland.client.POINTER_AXIS_VERTICAL_SCROLL {
+                p.scroll_steps += -discrete.to_f64()
+                p.scroll_discrete = true
+            }
+        },
+        .Frame => {
+            let d = if p.scroll_discrete { p.scroll_steps } else { p.scroll_axis }
+            if d != 0.0 {
+                p.events.push(.Pointer { surface: p.pointer_surface, kind: .Scroll, x: p.pointer_x, y: p.pointer_y, button: 0, delta: d })
+            }
+            p.scroll_steps = 0.0
+            p.scroll_axis = 0.0
+            p.scroll_discrete = false
+        },
+        _ => {},
+    }
+}
+
+priv fn Platform.handle_keyboard(mut p: Platform, ke: wayland.client.KeyboardEvent) needs { wayland.Native, Xkb } {
+    match ke {
+        .Keymap { format, fd, size } => {
+            if p.xkb_context != 0 && format == wayland.client.KEYBOARD_KEYMAP_FORMAT_XKB_V1 && size > 0 {
+                let at = wayland.C.mmap(0, size.to_u64(), 1, 2, fd, 0)
+                if at != wayland.MAP_FAILED {
+                    let map = Xkb.xkb_keymap_new_from_buffer_at(p.xkb_context, at, size.to_u64(), 1, 0)
+                    let _ = wayland.C.munmap(at, size.to_u64())
+                    if map != 0 {
+                        if p.xkb_state != 0 { Xkb.xkb_state_unref(p.xkb_state) }
+                        if p.xkb_keymap != 0 { Xkb.xkb_keymap_unref(p.xkb_keymap) }
+                        p.xkb_keymap = map
+                        p.xkb_state = Xkb.xkb_state_new(map)
+                    }
+                }
+            }
+            let _ = wayland.C.close(fd)
+        },
+        .Enter { surface, .. } => {
+            let sat = if surface is .Some(s) { s.proxy.at } else { 0 }
+            p.keyboard_surface = sat
+            let si = p.surf_index(sat)
+            p.keyboard_gen = if si >= 0 { p.surfaces[si.to_u64()].gen } else { 0 }
+            p.events.push(.KeyboardEnter { surface: sat })
+        },
+        .Leave { surface, .. } => {
+            let sat = if surface is .Some(s) { s.proxy.at } else { p.keyboard_surface }
+            let g = p.keyboard_gen
+            p.keyboard_surface = 0
+            p.keyboard_gen = 0
+            p.events.push(.KeyboardLeave { surface: sat, gen: g })
+        },
+        .Key { key, state, .. } => {
+            let keycode = key + 8
+            let text_buf: [u8; 32] = [0; 32]
+            let sym = if p.xkb_state != 0 { Xkb.xkb_state_key_get_one_sym(p.xkb_state, keycode) } else { 0 }
+            let utf8_len = if p.xkb_state != 0 && state == 1 { Xkb.xkb_state_key_get_utf8(p.xkb_state, keycode, mut text_buf) } else { 0 }
+            let text = ""
+            if utf8_len > 0 {
+                let n = if utf8_len > 31 { 31 } else { utf8_len }
+                text = std.text.from_utf8_lossy(text_buf[0..n.to_u64()])
+            }
+            let mods: u32 = 0
+            if p.xkb_state != 0 {
+                // XKB_STATE_MODS_EFFECTIVE (8) covers depressed/latched/locked modifiers.
+                if Xkb.xkb_state_mod_name_is_active(p.xkb_state, c"Shift", 8) > 0 { mods |= 1 }
+                if Xkb.xkb_state_mod_name_is_active(p.xkb_state, c"Control", 8) > 0 { mods |= 2 }
+                if Xkb.xkb_state_mod_name_is_active(p.xkb_state, c"Mod1", 8) > 0 { mods |= 4 }
+                if Xkb.xkb_state_mod_name_is_active(p.xkb_state, c"Mod4", 8) > 0 { mods |= 8 }
+            }
+            if state == 1 {
+                p.events.push(.Key { surface: p.keyboard_surface, key: sym, mods, text })
+            }
+        },
+        .Modifiers { mods_depressed, mods_latched, mods_locked, group, .. } => {
+            if p.xkb_state != 0 {
+                let _ = Xkb.xkb_state_update_mask(p.xkb_state, mods_depressed, mods_latched, mods_locked, 0, 0, group)
+            }
+        },
+        _ => {},
+    }
+}

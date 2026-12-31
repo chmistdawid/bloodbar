@@ -1,0 +1,252 @@
+/// Pure geometry tests for custom bar placement. No desktop or drawing calls.
+namespace bloodbar
+
+priv fn gs(w: f64, flex: bool) -> GeoSlot {
+    GeoSlot { w, flex }
+}
+
+priv fn near(a: f64, b: f64) -> bool {
+    std.f64.abs(a - b) < 0.001
+}
+
+test "layout geometry centers center group and keeps right list order" {
+    let left: Vec<GeoSlot> = []
+    left.push(gs(40.0, false))
+    let center: Vec<GeoSlot> = []
+    center.push(gs(30.0, false))
+    center.push(gs(50.0, false))
+    let right: Vec<GeoSlot> = []
+    right.push(gs(20.0, false))
+    right.push(gs(10.0, false))
+    let g = layout_geometry(400.0, left, center, right)
+    assert g.left[0].present && near(g.left[0].x, 6.0) && near(g.left[0].w, 40.0)
+    assert g.center[0].present && near(g.center[0].x, 158.0) && near(g.center[0].w, 30.0)
+    assert g.center[1].present && near(g.center[1].x, 192.0) && near(g.center[1].w, 50.0)
+    assert g.right[0].present && near(g.right[0].x, 360.0) && near(g.right[0].w, 20.0)
+    assert g.right[1].present && near(g.right[1].x, 384.0) && near(g.right[1].w, 10.0)
+    assert g.right[1].x + g.right[1].w <= 394.001
+}
+
+test "layout geometry empty sections and solo flex title" {
+    let left: Vec<GeoSlot> = []
+    left.push(gs(40.0, false))
+    let center: Vec<GeoSlot> = []
+    let right: Vec<GeoSlot> = []
+    let g = layout_geometry(300.0, left, center, right)
+    assert g.center.len() == 0u64 && g.right.len() == 0u64
+    assert g.left[0].present && near(g.left[0].x, 6.0) && near(g.left[0].w, 40.0)
+    let lone: Vec<GeoSlot> = []
+    lone.push(gs(0.0, true))
+    let empty: Vec<GeoSlot> = []
+    let g2 = layout_geometry(300.0, lone, empty, empty)
+    assert g2.left[0].present && near(g2.left[0].x, 6.0) && near(g2.left[0].w, 288.0)
+}
+
+test "layout geometry flex title fills left slack and elides to zero when tiny" {
+    let left: Vec<GeoSlot> = []
+    left.push(gs(60.0, false))
+    left.push(gs(0.0, true))
+    let center: Vec<GeoSlot> = []
+    center.push(gs(100.0, false))
+    let right: Vec<GeoSlot> = []
+    right.push(gs(80.0, false))
+    let g = layout_geometry(300.0, left, center, right)
+    assert near(g.left[0].x, 6.0) && near(g.left[0].w, 60.0)
+    assert g.left[1].present && near(g.left[1].x, 70.0) && near(g.left[1].w, 22.0)
+    assert near(g.center[0].x, 100.0) && near(g.center[0].w, 100.0)
+    assert near(g.right[0].x, 214.0) && near(g.right[0].w, 80.0)
+    assert g.left[1].x + g.left[1].w <= g.center[0].x - 7.999
+    // Just enough for fixed sections but no slack: flex title disappears.
+    let center2: Vec<GeoSlot> = []
+    center2.push(gs(40.0, false))
+    let empty: Vec<GeoSlot> = []
+    let tight = layout_geometry(130.0, left, center2, empty)
+    assert !tight.left[1].present && near(tight.left[1].w, 0.0)
+    assert tight.left[0].present && tight.center[0].present
+    assert tight.left[0].x + tight.left[0].w <= tight.center[0].x - 7.999
+    let zero = layout_geometry(12.0, left, center, right)
+    assert !zero.left[1].present
+}
+
+test "layout geometry title in right expands leftward without overlap" {
+    let left: Vec<GeoSlot> = []
+    left.push(gs(40.0, false))
+    let center: Vec<GeoSlot> = []
+    center.push(gs(60.0, false))
+    let right: Vec<GeoSlot> = []
+    right.push(gs(0.0, true))
+    right.push(gs(20.0, false))
+    let g = layout_geometry(300.0, left, center, right)
+    assert near(g.left[0].x, 6.0) && near(g.left[0].w, 40.0)
+    assert near(g.center[0].x, 120.0) && near(g.center[0].w, 60.0)
+    assert g.right[0].present && near(g.right[0].x, 188.0) && near(g.right[0].w, 82.0)
+    assert g.right[1].present && near(g.right[1].x, 274.0) && near(g.right[1].w, 20.0)
+    assert g.center[0].x + g.center[0].w <= g.right[0].x - 7.999
+    assert near(g.right[1].x + g.right[1].w, 294.0)
+}
+
+test "layout geometry title in center fills span between sides" {
+    let left: Vec<GeoSlot> = []
+    left.push(gs(40.0, false))
+    let center: Vec<GeoSlot> = []
+    center.push(gs(60.0, false))
+    center.push(gs(0.0, true))
+    let right: Vec<GeoSlot> = []
+    right.push(gs(40.0, false))
+    let g = layout_geometry(400.0, left, center, right)
+    assert near(g.left[0].x, 6.0) && near(g.left[0].w, 40.0)
+    assert near(g.center[0].x, 54.0) && near(g.center[0].w, 60.0)
+    assert g.center[1].present && near(g.center[1].x, 118.0) && near(g.center[1].w, 228.0)
+    assert near(g.right[0].x, 354.0) && near(g.right[0].w, 40.0)
+    assert g.center[1].x + g.center[1].w <= g.right[0].x - 7.999
+}
+
+test "layout geometry trims widest section without overlapping on narrow width" {
+    let left: Vec<GeoSlot> = []
+    left.push(gs(70.0, false))
+    let center: Vec<GeoSlot> = []
+    center.push(gs(30.0, false))
+    let right: Vec<GeoSlot> = []
+    right.push(gs(70.0, false))
+    let g = layout_geometry(120.0, left, center, right)
+    assert !g.left[0].present && near(g.left[0].w, 0.0)
+    assert g.center[0].present && near(g.center[0].x, 6.0) && near(g.center[0].w, 30.0)
+    assert g.right[0].present && near(g.right[0].x, 44.0) && near(g.right[0].w, 70.0)
+    assert g.center[0].x + g.center[0].w <= g.right[0].x - 7.999
+    assert g.right[0].x + g.right[0].w <= 114.001
+}
+
+test "layout geometry repeated dividers keep order and gaps" {
+    let left: Vec<GeoSlot> = []
+    left.push(gs(10.0, false))
+    left.push(gs(1.0, false))
+    left.push(gs(10.0, false))
+    let center: Vec<GeoSlot> = []
+    center.push(gs(1.0, false))
+    let right: Vec<GeoSlot> = []
+    right.push(gs(1.0, false))
+    right.push(gs(1.0, false))
+    let g = layout_geometry(200.0, left, center, right)
+    assert near(g.left[0].x, 6.0) && near(g.left[1].x, 20.0) && near(g.left[2].x, 25.0)
+    assert near(g.center[0].x, 99.5)
+    assert near(g.right[0].x, 188.0) && near(g.right[1].x, 193.0)
+    assert near(g.right[1].x + g.right[1].w, 194.0)
+}
+
+priv fn test_button(kind: u32, index: u64, rect: Rect) -> ButtonBox {
+    ButtonBox {
+        kind, index, rect, prefix: "", text: "", text_color: theme.default().text,
+        bold: false, selected: false, attention: false, hint: "",
+        active: false, focused: false,
+    }
+}
+
+priv fn hidden_clock() -> ButtonBox {
+    test_button(HIT_CLOCK, 0, Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+}
+
+test "custom placement shifts prebuilt groups and preserves order and indices" {
+    let ws_boxes: Vec<ButtonBox> = []
+    ws_boxes.push(test_button(HIT_WORKSPACE, 3, Rect { x: 0.0, y: 6.0, w: 30.0, h: 26.0 }))
+    ws_boxes.push(test_button(HIT_WORKSPACE, 7, Rect { x: 34.0, y: 6.0, w: 44.0, h: 26.0 }))
+    let ws_mod = CustomModule { kind: HIT_WORKSPACE, flex: false, width: 78.0, boxes: ws_boxes, group_gap: GEO_GAP }
+    let tray_boxes: Vec<ButtonBox> = []
+    tray_boxes.push(test_button(HIT_TRAY, 2, Rect { x: 0.0, y: 6.0, w: 20.0, h: 26.0 }))
+    tray_boxes.push(test_button(HIT_TRAY, 5, Rect { x: 22.0, y: 6.0, w: 24.0, h: 26.0 }))
+    let tray_mod = CustomModule { kind: HIT_TRAY, flex: false, width: 46.0, boxes: tray_boxes, group_gap: 2.0 }
+    let pieces = CustomPieces {
+        ws_boxes: [],
+        title_rect: Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+        clock: hidden_clock(),
+        right_boxes: [],
+        show_stats: false,
+        show_summary: false,
+    }
+    custom_place_module(ws_mod, 50.0, 78.0, 34.0, mut pieces)
+    custom_place_module(tray_mod, 200.0, 46.0, 34.0, mut pieces)
+    assert pieces.ws_boxes.len() == 2u64
+    assert near(pieces.ws_boxes[0].rect.x, 50.0) && near(pieces.ws_boxes[0].rect.y, 6.0) && pieces.ws_boxes[0].index == 3u64
+    assert near(pieces.ws_boxes[1].rect.x, 84.0) && pieces.ws_boxes[1].index == 7u64
+    assert near(pieces.ws_boxes[1].rect.x + pieces.ws_boxes[1].rect.w, 128.0)
+    assert pieces.right_boxes.len() == 2u64
+    assert near(pieces.right_boxes[0].rect.x, 200.0) && pieces.right_boxes[0].index == 2u64
+    assert near(pieces.right_boxes[1].rect.x, 222.0) && pieces.right_boxes[1].index == 5u64
+    assert pieces.clock.rect.w == 0.0 && pieces.title_rect.w == 0.0
+}
+
+test "custom placement anchors flex title and clock box" {
+    let title_mod = CustomModule { kind: HIT_TITLE, flex: true, width: 0.0, boxes: [], group_gap: 0.0 }
+    let clock_boxes: Vec<ButtonBox> = []
+    clock_boxes.push(test_button(HIT_CLOCK, 0, Rect { x: 0.0, y: 4.0, w: 70.0, h: 26.0 }))
+    let clock_mod = CustomModule { kind: HIT_CLOCK, flex: false, width: 70.0, boxes: clock_boxes, group_gap: 0.0 }
+    let pieces = CustomPieces {
+        ws_boxes: [],
+        title_rect: Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+        clock: hidden_clock(),
+        right_boxes: [],
+        show_stats: false,
+        show_summary: false,
+    }
+    custom_place_module(title_mod, 40.0, 120.0, 34.0, mut pieces)
+    custom_place_module(clock_mod, 300.0, 70.0, 34.0, mut pieces)
+    assert near(pieces.title_rect.x, 40.0) && near(pieces.title_rect.w, 120.0) && near(pieces.title_rect.h, 34.0)
+    assert near(pieces.clock.rect.x, 300.0) && near(pieces.clock.rect.y, 4.0) && near(pieces.clock.rect.w, 70.0)
+}
+
+test "hidden custom anchors do not hit or resolve" {
+    let l = BarLayout {
+        width: 400.0, height: 34.0,
+        workspace_boxes: [],
+        title_rect: Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+        title_text: "",
+        clock: hidden_clock(),
+        right_boxes: [],
+        compact: true, narrow: true, show_stats: false, show_summary: false,
+    }
+    assert layout.hit(l, 0.0, 0.0).is_none()
+    assert layout.find(l, HIT_CLOCK).is_none()
+    assert layout.find(l, HIT_WIDGETS).is_none()
+    assert layout.find_hint(l, HIT_CLOCK, 0).is_empty()
+}
+
+test "custom placements keep stable hit regions" {
+    let ws_boxes: Vec<ButtonBox> = []
+    ws_boxes.push(test_button(HIT_WORKSPACE, 9, Rect { x: 10.0, y: 4.0, w: 40.0, h: 26.0 }))
+    let right_boxes: Vec<ButtonBox> = []
+    right_boxes.push(test_button(HIT_CPU, 0, Rect { x: 200.0, y: 4.0, w: 80.0, h: 26.0 }))
+    let l = BarLayout {
+        width: 400.0, height: 34.0,
+        workspace_boxes: ws_boxes,
+        title_rect: Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+        title_text: "",
+        clock: test_button(HIT_CLOCK, 0, Rect { x: 100.0, y: 4.0, w: 60.0, h: 26.0 }),
+        right_boxes,
+        compact: true, narrow: false, show_stats: true, show_summary: false,
+    }
+    if layout.hit(l, 20.0, 10.0) is .Some(h) {
+        assert h.kind == HIT_WORKSPACE && h.index == 9u64
+    } else {
+        assert false
+    }
+    if layout.hit(l, 120.0, 10.0) is .Some(h) {
+        assert h.kind == HIT_CLOCK
+    } else {
+        assert false
+    }
+    if layout.hit(l, 230.0, 10.0) is .Some(h) {
+        assert h.kind == HIT_CPU && h.index == 0u64
+    } else {
+        assert false
+    }
+    assert layout.hit(l, 390.0, 10.0).is_none()
+    if layout.find(l, HIT_CPU) is .Some(r) {
+        assert near(r.x, 200.0) && near(r.w, 80.0)
+    } else {
+        assert false
+    }
+    if layout.find_index(l, HIT_WORKSPACE, 9) is .Some(r) {
+        assert near(r.x, 10.0)
+    } else {
+        assert false
+    }
+}

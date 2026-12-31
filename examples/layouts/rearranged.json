@@ -1,0 +1,8 @@
+{
+  "layout": {
+    "left": ["workspaces", "clock", "widgets", "title"],
+    "center": [],
+    "right": ["network", "audio", "divider", "memory", "cpu", "disk", "divider", "tray"]
+  },
+  "widgetMenu": ["Focus timer", "Media", "Hardware", "Notifications", "Network", "Microphone", "Clipboard"]
+}

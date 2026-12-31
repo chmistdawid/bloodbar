@@ -1,0 +1,535 @@
+/// Pure unit tests for tray helpers. No live bus or watcher is started.
+namespace bloodbar
+
+test "status string maps status enum" {
+    assert status_from_str("Passive") == .Passive
+    assert status_from_str("NeedsAttention") == .NeedsAttention
+    assert status_from_str("Active") == .Active
+    assert status_from_str("") == .Active
+    assert status_from_str("something") == .Active
+}
+
+test "menu labels drop mnemonic underscores" {
+    assert clean_label("_Open") == "Open"
+    assert clean_label("Save _As...") == "Save As..."
+    assert clean_label("Plain") == "Plain"
+    assert clean_label("a_b_c") == "abc"
+}
+
+priv fn tray_test_with_nul(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.push_byte(0)
+    b.push_str("x")
+    let r = try b.into_str()
+    match r {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+}
+
+priv fn tray_test_unref_msg(msg: u64) needs { TrayC } {
+    if msg != 0 { TrayC.dbus_message_unref(msg) }
+}
+
+test "registration parsing handles path, service-path, and bare service" {
+    provide { TrayC } {
+        if parse_registration("/StatusNotifierItem", ":1.9") is .Some(r) {
+            assert r.service == ":1.9"
+            assert r.path == "/StatusNotifierItem"
+            assert r.registration == ":1.9/StatusNotifierItem"
+        } else {
+            assert false
+        }
+        if parse_registration("/", ":1.9") is .Some(r) {
+            assert r.service == ":1.9"
+            assert r.path == "/"
+            assert r.registration == ":1.9/"
+        } else {
+            assert false
+        }
+        if parse_registration(":1.9/org/ayatana/NotificationItem/nm_applet", "") is .Some(r) {
+            assert r.service == ":1.9"
+            assert r.path == "/org/ayatana/NotificationItem/nm_applet"
+            assert r.registration == ":1.9/org/ayatana/NotificationItem/nm_applet"
+        } else {
+            assert false
+        }
+        if parse_registration("org.kde.StatusNotifierItem-foo-1", ":1.3") is .Some(r) {
+            assert r.service == "org.kde.StatusNotifierItem-foo-1"
+            assert r.path == "/StatusNotifierItem"
+            assert r.registration == "org.kde.StatusNotifierItem-foo-1/StatusNotifierItem"
+        } else {
+            assert false
+        }
+        if parse_registration("/StatusNotifierItem", "") is .Some(r) {
+            assert false
+        }
+        if parse_registration("", ":1.2") is .Some(r) {
+            assert false
+        }
+    }
+}
+
+test "registration parsing rejects invalid names, paths, and NULs" {
+    provide { TrayC } {
+        assert parse_registration("bad name", ":1.2").is_none()
+        assert parse_registration(":1..2", ":1.2").is_none()
+        assert parse_registration("foo", ":1.2").is_none()
+        assert parse_registration("org..foo", ":1.2").is_none()
+        assert parse_registration(":1.2/bad path", "").is_none()
+        assert parse_registration(":1.2/bad-path", "").is_none()
+        assert parse_registration("/bad-path", ":1.2").is_none()
+        assert parse_registration(":1.2//", "").is_none()
+        assert parse_registration(":1.2/trailing/", "").is_none()
+        assert parse_registration("/bad//path", ":1.2").is_none()
+        assert parse_registration("/", "").is_none()
+        assert parse_registration("/StatusNotifierItem", "bad sender").is_none()
+        assert parse_registration("/StatusNotifierItem", "org..bad").is_none()
+        let raw_nul = tray_test_with_nul(":1.2")
+        assert has_nul(raw_nul)
+        assert parse_registration(raw_nul, "").is_none()
+        let sender_nul = tray_test_with_nul(":1.2")
+        assert parse_registration("/StatusNotifierItem", sender_nul).is_none()
+    }
+}
+
+test "D-Bus constructors reject invalid dynamic arguments" {
+    provide { TrayC } {
+        assert dbus_valid_bus_name(":1.9")
+        assert dbus_valid_bus_name("org.kde.StatusNotifierItem-foo-1")
+        assert !dbus_valid_bus_name("bad name")
+        assert !dbus_valid_bus_name(":1..2")
+        assert dbus_valid_path("/")
+        assert dbus_valid_path("/StatusNotifierItem")
+        assert dbus_valid_path("/org/ayatana/NotificationItem/nm_applet")
+        assert !dbus_valid_path("")
+        assert !dbus_valid_path("/bad//path")
+        assert !dbus_valid_path("/trailing/")
+        assert dbus_valid_interface(ITEM_IFACE)
+        assert dbus_valid_member("Activate")
+        assert dbus_valid_error_name("org.freedesktop.DBus.Error.InvalidArgs")
+        assert !dbus_valid_error_name("bad error")
+        assert !dbus_valid_utf8(tray_test_with_nul("text"))
+
+        let ok_call = new_call(":1.9", "/StatusNotifierItem", ITEM_IFACE, "Activate")
+        assert ok_call != 0
+        tray_test_unref_msg(ok_call)
+        let ok_well_known = new_call("org.kde.StatusNotifierItem-foo-1", "/", ITEM_IFACE, "Activate")
+        assert ok_well_known != 0
+        tray_test_unref_msg(ok_well_known)
+        let bad_dest = new_call("bad dest", "/StatusNotifierItem", ITEM_IFACE, "Activate")
+        assert bad_dest == 0
+        tray_test_unref_msg(bad_dest)
+        let bad_path = new_call(":1.9", "/bad//menu", MENU_IFACE, "Event")
+        assert bad_path == 0
+        tray_test_unref_msg(bad_path)
+        let bad_hyphen = new_call(":1.9", "/bad-path", ITEM_IFACE, "Activate")
+        assert bad_hyphen == 0
+        tray_test_unref_msg(bad_hyphen)
+        let blank_path = new_call(":1.9", "", ITEM_IFACE, "Activate")
+        assert blank_path == 0
+        tray_test_unref_msg(blank_path)
+        let nul_dest = new_call(tray_test_with_nul(":1.9"), "/StatusNotifierItem", ITEM_IFACE, "Activate")
+        assert nul_dest == 0
+        tray_test_unref_msg(nul_dest)
+        let nul_path = new_call(":1.9", tray_test_with_nul("/StatusNotifierItem"), ITEM_IFACE, "Activate")
+        assert nul_path == 0
+        tray_test_unref_msg(nul_path)
+        let bad_iface = new_call(":1.9", "/StatusNotifierItem", "bad iface", "Activate")
+        assert bad_iface == 0
+        tray_test_unref_msg(bad_iface)
+        let bad_member = new_call(":1.9", "/StatusNotifierItem", ITEM_IFACE, "bad member")
+        assert bad_member == 0
+        tray_test_unref_msg(bad_member)
+
+        let ok_signal = new_signal_msg(WATCHER_PATH, WATCHER_IFACE, "StatusNotifierHostRegistered")
+        assert ok_signal != 0
+        tray_test_unref_msg(ok_signal)
+        let bad_signal = new_signal_msg("/bad//signal", WATCHER_IFACE, "StatusNotifierHostRegistered")
+        assert bad_signal == 0
+        tray_test_unref_msg(bad_signal)
+        let nul_signal = new_signal_msg(tray_test_with_nul(WATCHER_PATH), WATCHER_IFACE, "StatusNotifierHostRegistered")
+        assert nul_signal == 0
+        tray_test_unref_msg(nul_signal)
+
+        let msg = TrayC.dbus_message_new(MSG_METHOD_RETURN)
+        assert msg != 0
+        let it = iter_zero()
+        TrayC.dbus_message_iter_init_append(msg, mut it)
+        add_str(mut it, T_STRING, tray_test_with_nul("hello"))
+        let root = iter_zero()
+        assert TrayC.dbus_message_iter_init(msg, mut root) == 0
+        tray_test_unref_msg(msg)
+    }
+}
+
+priv fn tray_test_add_u8(mut it: Iter, v: u8) needs { TrayC } {
+    let x = v
+    let _ = TrayC.dbus_message_iter_append_basic_u8(mut it, T_BYTE, mut x)
+}
+
+priv fn tray_test_append_pixmap(mut arr: Iter, w: i32, h: i32, byte_count: u64) needs { TrayC } {
+    let st = open_child(mut arr, T_STRUCT, 0)
+    add_i32(mut st, w)
+    add_i32(mut st, h)
+    let bytes = open_child(mut st, T_ARRAY, std.ffi.CStr.as_ptr(c"y"))
+    for i in 0..byte_count {
+        tray_test_add_u8(mut bytes, 0x11u8)
+    }
+    close_child(mut st, mut bytes)
+    close_child(mut arr, mut st)
+}
+
+priv fn tray_test_pixmap_props(include_invalid: bool, include_valid: bool) -> u64 needs { TrayC } {
+    let reply = TrayC.dbus_message_new(MSG_METHOD_RETURN)
+    if reply == 0 { return 0 }
+    let root = iter_zero()
+    TrayC.dbus_message_iter_init_append(reply, mut root)
+    let props = open_child(mut root, T_ARRAY, std.ffi.CStr.as_ptr(c"{sv}"))
+    let name_de = open_child(mut props, T_DICT_ENTRY, 0)
+    add_str(mut name_de, T_STRING, "IconName")
+    let name_v = open_child(mut name_de, T_VARIANT, std.ffi.CStr.as_ptr(c"s"))
+    add_str(mut name_v, T_STRING, "fallback-icon")
+    close_child(mut name_de, mut name_v)
+    close_child(mut props, mut name_de)
+    let pix_de = open_child(mut props, T_DICT_ENTRY, 0)
+    add_str(mut pix_de, T_STRING, "IconPixmap")
+    let pix_v = open_child(mut pix_de, T_VARIANT, std.ffi.CStr.as_ptr(c"a(iiay)"))
+    let pixs = open_child(mut pix_v, T_ARRAY, std.ffi.CStr.as_ptr(c"(iiay)"))
+    if include_invalid {
+        tray_test_append_pixmap(mut pixs, 4097, 1, 0)
+        tray_test_append_pixmap(mut pixs, 2, 2, 12)
+        tray_test_append_pixmap(mut pixs, 1, 1, 8)
+        tray_test_append_pixmap(mut pixs, -1, 1, 0)
+    }
+    if include_valid {
+        tray_test_append_pixmap(mut pixs, 1, 1, 4)
+        tray_test_append_pixmap(mut pixs, 24, 24, 2304)
+    }
+    close_child(mut pix_v, mut pixs)
+    close_child(mut pix_de, mut pix_v)
+    close_child(mut props, mut pix_de)
+    close_child(mut root, mut props)
+    reply
+}
+
+test "SNI pixmap bounds reject oversized and inconsistent sizes" {
+    assert pixmap_size_ok(1, 1)
+    assert pixmap_size_ok(4096, 4096)
+    assert !pixmap_size_ok(4097, 1)
+    assert !pixmap_size_ok(1, 4097)
+    assert !pixmap_size_ok(0, 1)
+    assert !pixmap_size_ok(1, 0)
+    assert !pixmap_size_ok(-1, 1)
+    assert pixmap_need_bytes(1, 1) == 4u64
+    assert pixmap_need_bytes(4096, 4096) == 67_108_864u64
+    provide { TrayC } {
+        let only_bad = tray_test_pixmap_props(true, false)
+        assert only_bad != 0
+        if parse_props_reply(only_bad) is .Some(p) {
+            assert p.normal_pixmap.is_none()
+            assert p.normal_icon_name == "fallback-icon"
+        } else {
+            assert false
+        }
+        tray_test_unref_msg(only_bad)
+        let mixed = tray_test_pixmap_props(true, true)
+        assert mixed != 0
+        if parse_props_reply(mixed) is .Some(p) {
+            if p.normal_pixmap is .Some(img) {
+                assert img.width == 24u32 && img.height == 24u32
+                assert img.pixels.len() == 2304u64
+            } else {
+                assert false
+            }
+            assert p.normal_icon_name == "fallback-icon"
+        } else {
+            assert false
+        }
+        tray_test_unref_msg(mixed)
+    }
+}
+
+test "ARGB network-order pixmap becomes straight RGBA" {
+    let raw = [0xffu8, 0x10u8, 0x20u8, 0x30u8]
+    let img = argb_to_image(raw, 1, 1)
+    assert img.width == 1
+    assert img.height == 1
+    assert img.pixels.len() == 4
+    assert img.pixels[0] == 0x10
+    assert img.pixels[1] == 0x20
+    assert img.pixels[2] == 0x30
+    assert img.pixels[3] == 0xff
+}
+
+test "image clone copies pixels" {
+    let src = Image { width: 1, height: 2, pixels: [1u8, 2, 3, 4, 5, 6, 7, 8] }
+    let dst = clone_image(src)
+    assert dst.width == 1
+    assert dst.height == 2
+    assert dst.pixels.len() == 8
+    assert dst.pixels[0] == 1
+    assert dst.pixels[7] == 8
+}
+
+test "icon search lists have stable coverage" {
+    assert icon_sizes().len() == 10
+    assert icon_subdirs().len() == 6
+    let themes = icon_themes()
+    assert themes.len() == 9
+    assert themes[0] == "hicolor"
+    assert !themes.contains("nonexistent-theme")
+}
+
+test "symbol widths match rendered ink widths" {
+    assert symbol_width(ICON_CPU) == 14.0
+    assert symbol_width(ICON_MEM) == 14.0
+    assert symbol_width(ICON_DISK) == 13.0
+    assert symbol_width(ICON_PLAY) == 10.0
+    assert symbol_width(ICON_PAUSE) == 9.0
+    assert symbol_width(ICON_MIC_ON) == 8.0
+    assert symbol_width(ICON_MIC_OFF) == 14.0
+    assert symbol_width(ICON_WIDGETS) == 12.0
+    assert symbol_width(ICON_AUDIO_NONE) == 11.0
+    assert symbol_width(ICON_AUDIO_MUTED) == 13.0
+    assert symbol_width(ICON_AUDIO_ON) == 14.0
+    assert symbol_width(ICON_NET_ON) == 12.0
+    assert symbol_width(ICON_NET_OFF) == 11.0
+    assert symbol_width("") == 0.0
+}
+
+test "icon theme path finds 22x22 app icon" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bloodbar-tray-icon", { dir =>
+            let a = dir.clone()
+            a.push("/hicolor")
+            std.sys.Fs.create_dir(a) catch { _ => { assert false; return } }
+            let b = a.clone()
+            b.push("/22x22")
+            std.sys.Fs.create_dir(b) catch { _ => { assert false; return } }
+            let c = b.clone()
+            c.push("/apps")
+            std.sys.Fs.create_dir(c) catch { _ => { assert false; return } }
+            let f = c.clone()
+            f.push("/nm-test.png")
+            std.sys.write_text(f, "x") catch { _ => { assert false; return } }
+            let found = resolve_icon_file("nm-test", dir)
+            if found is .Some(p) {
+                assert p.ends_with("/hicolor/22x22/apps/nm-test.png")
+            } else {
+                assert false
+            }
+        }) catch { _ => assert false }
+    }
+}
+
+priv fn tray_test_icon_item(theme_path: str, name: str) -> TrayItem {
+    TrayItem {
+        id: "",
+        title: "",
+        tooltip_title: "",
+        icon_name: "",
+        icon: .None,
+        status: .Active,
+        only_menu: false,
+        has_menu: false,
+        service: "",
+        path: "",
+        registration: "",
+        owner_unique: "",
+        icon_theme_path: theme_path.clone(),
+        normal_icon_name: name.clone(),
+        attention_icon_name: "",
+        normal_pixmap: .None,
+        attention_pixmap: .None,
+        menu_path: "",
+        tooltip_desc: "",
+        loaded_key: "",
+        loaded_ok: false,
+        icon_retry_ns: 0,
+        dirty: false,
+        fetching: false,
+    }
+}
+
+test "missing icon lookup uses negative cache backoff" {
+    provide { std.sys.Host, TrayC } {
+        std.r#test.with_temp_dir("bloodbar-tray-miss", { dir =>
+            let item = tray_test_icon_item(dir, "does-not-exist")
+            update_item_icon_at(mut item, 1_000_000_000u64)
+            assert item.icon.is_none()
+            assert item.loaded_key == "does-not-exist|${dir}"
+            assert item.icon_retry_ns == 1_000_000_000u64 + ICON_MISS_BACKOFF_NS
+            let retry = item.icon_retry_ns
+            update_item_icon_at(mut item, 1_001_000_000u64)
+            assert item.icon.is_none()
+            assert item.icon_retry_ns == retry
+            update_item_icon_at(mut item, retry)
+            assert item.icon.is_none()
+            assert item.icon_retry_ns == retry + ICON_MISS_BACKOFF_NS
+        }) catch { _ => assert false }
+    }
+}
+
+priv fn tray_test_menu_reply_start() -> u64 needs { TrayC } {
+    TrayC.dbus_message_new(MSG_METHOD_RETURN)
+}
+
+priv fn tray_test_append_layout(mut parent: Iter, label: str, child_id: i32) needs { TrayC } {
+    let layout = open_child(mut parent, T_STRUCT, 0)
+    add_i32(mut layout, 0)
+    let props = open_child(mut layout, T_ARRAY, std.ffi.CStr.as_ptr(c"{sv}"))
+    close_child(mut layout, mut props)
+    let kids = open_child(mut layout, T_ARRAY, std.ffi.CStr.as_ptr(c"v"))
+    let var = open_child(mut kids, T_VARIANT, std.ffi.CStr.as_ptr(c"(ia{sv}av)"))
+    let node = open_child(mut var, T_STRUCT, 0)
+    add_i32(mut node, child_id)
+    let nprops = open_child(mut node, T_ARRAY, std.ffi.CStr.as_ptr(c"{sv}"))
+    let de = open_child(mut nprops, T_DICT_ENTRY, 0)
+    add_str(mut de, T_STRING, "label")
+    let lv = open_child(mut de, T_VARIANT, std.ffi.CStr.as_ptr(c"s"))
+    add_str(mut lv, T_STRING, label)
+    close_child(mut de, mut lv)
+    close_child(mut nprops, mut de)
+    close_child(mut node, mut nprops)
+    let nkids = open_child(mut node, T_ARRAY, std.ffi.CStr.as_ptr(c"v"))
+    close_child(mut node, mut nkids)
+    close_child(mut var, mut node)
+    close_child(mut kids, mut var)
+    close_child(mut layout, mut kids)
+    close_child(mut parent, mut layout)
+}
+
+priv fn tray_test_menu_reply(wrapped: bool) -> u64 needs { TrayC } {
+    let reply = tray_test_menu_reply_start()
+    if reply == 0 { return 0 }
+    let root = iter_zero()
+    TrayC.dbus_message_iter_init_append(reply, mut root)
+    if wrapped {
+        let wrap = open_child(mut root, T_STRUCT, 0)
+        add_u32(mut wrap, T_U32, 5)
+        tray_test_append_layout(mut wrap, "_Open", 42)
+        close_child(mut root, mut wrap)
+    } else {
+        add_u32(mut root, T_U32, 5)
+        tray_test_append_layout(mut root, "_Open", 42)
+    }
+    reply
+}
+
+test "menu reply parses standard u(ia{sv}av) layout" {
+    provide { TrayC } {
+        let reply = tray_test_menu_reply(false)
+        assert reply != 0
+        if parse_menu_reply(reply) is .Some(entries) {
+            assert entries.len() == 1
+            assert entries[0].id == 42
+            assert entries[0].label == "Open"
+        } else {
+            assert false
+        }
+        TrayC.dbus_message_unref(reply)
+    }
+}
+
+test "menu reply parses optional wrapped layout" {
+    provide { TrayC } {
+        let reply = tray_test_menu_reply(true)
+        assert reply != 0
+        if parse_menu_reply(reply) is .Some(entries) {
+            assert entries.len() == 1
+            assert entries[0].id == 42
+            assert entries[0].label == "Open"
+        } else {
+            assert false
+        }
+        TrayC.dbus_message_unref(reply)
+    }
+}
+
+test "menu reply rejects malformed top-level types safely" {
+    provide { TrayC } {
+        let reply = tray_test_menu_reply_start()
+        assert reply != 0
+        let root = iter_zero()
+        TrayC.dbus_message_iter_init_append(reply, mut root)
+        add_u32(mut root, T_U32, 1)
+        add_str(mut root, T_STRING, "not-a-struct")
+        assert parse_menu_reply(reply).is_none()
+        TrayC.dbus_message_unref(reply)
+
+        let bad = tray_test_menu_reply_start()
+        assert bad != 0
+        let it = iter_zero()
+        TrayC.dbus_message_iter_init_append(bad, mut it)
+        let wrap = open_child(mut it, T_STRUCT, 0)
+        add_str(mut wrap, T_STRING, "not-a-revision")
+        let st = open_child(mut wrap, T_STRUCT, 0)
+        close_child(mut wrap, mut st)
+        close_child(mut it, mut wrap)
+        assert parse_menu_reply(bad).is_none()
+        TrayC.dbus_message_unref(bad)
+    }
+}
+
+test "menu reply skips malformed nested child nodes safely" {
+    provide { TrayC } {
+        let reply = tray_test_menu_reply_start()
+        assert reply != 0
+        let root = iter_zero()
+        TrayC.dbus_message_iter_init_append(reply, mut root)
+        add_u32(mut root, T_U32, 1)
+        let layout = open_child(mut root, T_STRUCT, 0)
+        add_i32(mut layout, 0)
+        let props = open_child(mut layout, T_ARRAY, std.ffi.CStr.as_ptr(c"{sv}"))
+        close_child(mut layout, mut props)
+        let kids = open_child(mut layout, T_ARRAY, std.ffi.CStr.as_ptr(c"v"))
+        let bad_var = open_child(mut kids, T_VARIANT, std.ffi.CStr.as_ptr(c"(si)"))
+        let bad_node = open_child(mut bad_var, T_STRUCT, 0)
+        add_str(mut bad_node, T_STRING, "wrong-id-type")
+        add_i32(mut bad_node, 7)
+        close_child(mut bad_var, mut bad_node)
+        close_child(mut kids, mut bad_var)
+        let str_var = open_child(mut kids, T_VARIANT, std.ffi.CStr.as_ptr(c"s"))
+        add_str(mut str_var, T_STRING, "not-a-node")
+        close_child(mut kids, mut str_var)
+        close_child(mut layout, mut kids)
+        close_child(mut root, mut layout)
+        if parse_menu_reply(reply) is .Some(entries) {
+            assert entries.len() == 0
+        } else {
+            assert false
+        }
+        TrayC.dbus_message_unref(reply)
+    }
+}
+
+test "malformed tooltip struct does not read basic values" {
+    provide { TrayC } {
+        let reply = tray_test_menu_reply_start()
+        assert reply != 0
+        let root = iter_zero()
+        TrayC.dbus_message_iter_init_append(reply, mut root)
+        let arr = open_child(mut root, T_ARRAY, std.ffi.CStr.as_ptr(c"{sv}"))
+        let de = open_child(mut arr, T_DICT_ENTRY, 0)
+        add_str(mut de, T_STRING, "ToolTip")
+        let var = open_child(mut de, T_VARIANT, std.ffi.CStr.as_ptr(c"(iiii)"))
+        let st = open_child(mut var, T_STRUCT, 0)
+        add_i32(mut st, 1)
+        add_i32(mut st, 2)
+        add_i32(mut st, 3)
+        add_i32(mut st, 4)
+        close_child(mut var, mut st)
+        close_child(mut de, mut var)
+        close_child(mut arr, mut de)
+        close_child(mut root, mut arr)
+        if parse_props_reply(reply) is .Some(props) {
+            assert props.tooltip_title == ""
+            assert props.tooltip_desc == ""
+        } else {
+            assert false
+        }
+        TrayC.dbus_message_unref(reply)
+    }
+}

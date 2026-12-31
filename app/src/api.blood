@@ -1,0 +1,144 @@
+/// Shared primitives for the Bloodbar modules.
+namespace bloodbar
+
+@derive(Copy, Eq)
+pub struct Color {
+    pub r: f64
+    pub g: f64
+    pub b: f64
+    pub a: f64
+}
+
+@derive(Copy)
+pub struct Rect {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+}
+
+@derive(Copy)
+pub struct Size {
+    pub w: f64
+    pub h: f64
+}
+
+pub struct Image {
+    pub width: u32
+    pub height: u32
+    pub pixels: Vec<u8>
+}
+
+@derive(Copy)
+pub enum EventKind { Move, Press, Release, Scroll, Key, Text, Leave }
+
+pub struct Event {
+    pub kind: EventKind
+    pub x: f64
+    pub y: f64
+    pub button: u32
+    pub delta: f64
+    pub key: u32
+    pub modifiers: u32
+    pub text: str
+}
+
+@derive(Copy)
+pub enum ActionKind { Exec, CopyText, Notify }
+
+pub struct Action {
+    pub kind: ActionKind
+    pub program: str
+    pub args: Vec<str>
+    pub title: str
+    pub body: str
+    pub text: str
+}
+
+pub struct Actions {
+    pub items: Vec<Action>
+}
+
+pub fn actions.new() -> Actions {
+    Actions { items: [] }
+}
+
+pub fn actions.exec(mut a: Actions, program: str, move args: Vec<str>) {
+    a.items.push(Action {
+        kind: .Exec,
+        program: program.clone(),
+        args,
+        title: "",
+        body: "",
+        text: "",
+    })
+}
+
+pub fn actions.copy(mut a: Actions, text: str) {
+    a.items.push(Action {
+        kind: .CopyText,
+        program: "",
+        args: [],
+        title: "",
+        body: "",
+        text: text.clone(),
+    })
+}
+
+pub fn actions.notify(mut a: Actions, title: str, body: str) {
+    a.items.push(Action {
+        kind: .Notify,
+        program: "",
+        args: [],
+        title: title.clone(),
+        body: body.clone(),
+        text: "",
+    })
+}
+
+pub struct Theme {
+    pub font: str
+    pub symbol_font: str
+    pub font_size: f64
+    pub height: f64
+    pub margin: f64
+    pub background: Color
+    pub popup: Color
+    pub border: Color
+    pub text: Color
+    pub bright: Color
+    pub secondary: Color
+    pub dim: Color
+    pub hover: Color
+    pub selected: Color
+    pub attention: Color
+}
+
+pub fn color(r: u8, g: u8, b: u8, a: f64) -> Color {
+    Color { r: r.to_f64() / 255.0, g: g.to_f64() / 255.0, b: b.to_f64() / 255.0, a }
+}
+
+pub fn theme.default() -> Theme {
+    let white = color(252, 252, 250, 1.0)
+    Theme {
+        font: "Iosevka Nerd Font Mono",
+        symbol_font: "Iosevka Nerd Font",
+        font_size: 14.0,
+        height: 34.0,
+        margin: 10.0,
+        background: color(38, 36, 39, 0.9),
+        popup: color(38, 36, 39, 0.98),
+        border: color(84, 84, 82, 0.6),
+        text: Color { r: white.r, g: white.g, b: white.b, a: 0.75 },
+        bright: Color { r: white.r, g: white.g, b: white.b, a: 0.9 },
+        secondary: Color { r: white.r, g: white.g, b: white.b, a: 0.6 },
+        dim: Color { r: white.r, g: white.g, b: white.b, a: 0.4 },
+        hover: color(84, 84, 82, 0.3),
+        selected: color(84, 84, 82, 0.45),
+        attention: color(84, 84, 82, 0.6),
+    }
+}
+
+pub fn theme.with_alpha(c: Color, a: f64) -> Color {
+    Color { r: c.r, g: c.g, b: c.b, a }
+}

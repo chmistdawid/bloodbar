@@ -1,0 +1,2157 @@
+/// Focus timer, clipboard history, media, notifications, microphone page and the popup UI.
+namespace bloodbar
+
+pub struct PlayerInfo {
+    pub identity: str
+    pub instance: str
+    pub track_title: str
+    pub track_artist: str
+    pub is_playing: bool
+    pub can_seek: bool
+    pub can_go_previous: bool
+    pub can_go_next: bool
+    pub can_play: bool
+    pub can_pause: bool
+    pub can_toggle_playing: bool
+    pub position_ms: u64
+    pub length_ms: u64
+}
+
+pub struct NotificationItem {
+    pub appname: str
+    pub summary: str
+    pub body: str
+}
+
+pub struct WidgetsState {
+    pub on_break: bool = false
+    pub remaining: i64 = 1500i64
+    pub deadline_ms: i64 = 0i64
+    pub clips: Vec<str> = Vec.new<str>()
+    pub capture: bool = true
+    pub watcher_failed: bool = false
+    pub mic_available: bool = false
+    pub mic_description: str = ""
+    pub mic_muted: bool = false
+    pub recording: bool = false
+    pub player: Option<PlayerInfo> = .None
+    pub notifications: Vec<NotificationItem> = Vec.new<NotificationItem>()
+    pub notifications_dnd: Option<bool> = .None
+    pub notifications_failed: bool = false
+    pub popup_page: str = ""
+    pub menu_pages: Vec<str> = Vec.new<str>()
+
+    pub clip_search: str = ""
+    pub clip_scroll: u64 = 0u64
+    pub clip_search_focused: bool = true
+    pub menu_index: i64 = 0i64
+    pub notif_scroll: f64 = 0.0
+    pub hover_x: f64 = -999.0
+    pub hover_y: f64 = -999.0
+    pub hover_valid: bool = false
+    pub media_dragging: bool = false
+    pub media_hold_until_ms: i64 = 0i64
+    pub player_name: str = ""
+    pub player_instance: str = ""
+    pub last_now_ms: i64 = 0i64
+    pub last_tick_ms: i64 = 0i64
+    pub last_page: str = ""
+    pub media_next_ms: i64 = 0i64
+    pub notif_next_ms: i64 = 0i64
+    pub notif_refresh_due: bool = false
+    pub watcher_pid: u64 = 0u64
+    pub clip_child: u64 = 0u64
+    pub clip_pending: str = ""
+    pub clip_discard: bool = false
+    pub mic_hold_until_ms: i64 = 0i64
+    pub media_caps_next_ms: i64 = 0i64
+    pub changed: bool = false
+}
+
+priv const POPUP_W: f64 = 350.0
+priv const PAD: f64 = 14.0
+priv const CONTENT_X: f64 = 14.0
+priv const CONTENT_W: f64 = 322.0
+priv const CONTENT_Y: f64 = 65.0
+priv const LINE_H: f64 = 18.0
+priv const ENTRY_H: f64 = 34.0
+priv const BTN_H: f64 = 26.0
+priv const METER_H: f64 = 57.0
+priv const METER_STEP: f64 = 71.0
+priv const WRAP_COLS: u64 = 38u64
+priv const MAX_CLIPS: u64 = 30u64
+priv const MAX_CLIP_BYTES: u64 = 16384u64
+priv const MAX_SEARCH_BYTES: u64 = 256u64
+priv const MAX_CLIP_FRAME_BYTES: u64 = MAX_CLIP_BYTES * 6u64 + 64u64
+priv const CLIP_READ_BUDGET: u64 = 262144u64
+priv const MEDIA_TOGGLE_HOLD_MS: i64 = 400i64
+priv const MEDIA_SEEK_HOLD_MS: i64 = 800i64
+priv const MIC_MUTE_HOLD_MS: i64 = 2000i64
+priv const MEDIA_CAPS_INTERVAL_MS: i64 = 5000i64
+
+priv const KEY_ESCAPE: u32 = 0xff1bu32
+priv const KEY_RETURN: u32 = 0xff0du32
+priv const KEY_BACKSPACE: u32 = 0xff08u32
+priv const KEY_UP: u32 = 0xff52u32
+priv const KEY_DOWN: u32 = 0xff54u32
+
+priv const PAGES: [str; 7] = [
+    "Hardware",
+    "Network",
+    "Media",
+    "Focus timer",
+    "Microphone",
+    "Clipboard",
+    "Notifications",
+]
+
+priv fn default_menu_pages() -> Vec<str> {
+    let pages = Vec.new<str>()
+    for i in 0..PAGES.len() {
+        pages.push(PAGES[i].clone())
+    }
+    pages
+}
+
+priv fn clamp_menu_index(mut w: WidgetsState) {
+    let count = w.menu_pages.len().to_i64()
+    if count <= 0i64 {
+        w.menu_index = 0i64
+        return
+    }
+    if w.menu_index < 0i64 { w.menu_index = 0i64 }
+    if w.menu_index >= count { w.menu_index = count - 1i64 }
+}
+
+/// Sets the widget menu from config (None restores the full default menu,
+/// Some replaces it with exactly those page labels, including empty).
+pub fn widgets.set_menu(mut w: WidgetsState, menu: Option<Vec<str>>) -> bool {
+    let next = match menu {
+        .Some(pages) => pages.clone(),
+        .None => default_menu_pages(),
+    }
+    let same = next.len() == w.menu_pages.len()
+    if same {
+        for i in 0..next.len() {
+            if next[i] != w.menu_pages[i] {
+                same = false
+                break
+            }
+        }
+    }
+    if same { return false }
+    w.menu_pages = next
+    w.hover_valid = false
+    clamp_menu_index(mut w)
+    true
+}
+
+// ---------- small pure helpers ----------
+
+priv fn opt_u8_percent(value: Option<u8>) -> str {
+    match value {
+        .Some(v) => "${v}%"
+        .None => "—"
+    }
+}
+
+priv fn opt_u64_rate(value: Option<u64>) -> str {
+    match value {
+        .Some(v) => {
+            if v < 1024u64 {
+                "${v} B/s"
+            } else if v < 1048576u64 {
+                let k = std.text.fmt_f64_fixed(v.to_f64() / 1024.0, 1u64)
+                "${k} KiB/s"
+            } else {
+                let m = std.text.fmt_f64_fixed(v.to_f64() / 1048576.0, 1u64)
+                "${m} MiB/s"
+            }
+        }
+        .None => "—"
+    }
+}
+
+priv fn parse_u64_safe(text: str) -> u64 {
+    std.num.parse_u64(text.trim()) ?? 0u64
+}
+
+priv fn clamp01(value: f64) -> f64 {
+    if value < 0.0 {
+        0.0
+    } else if value > 1.0 {
+        1.0
+    } else {
+        value
+    }
+}
+
+priv fn hit_rect(ev: Event, x: f64, y: f64, w: f64, h: f64) -> bool {
+    ev.x >= x && ev.x < x + w && ev.y >= y && ev.y < y + h
+}
+
+priv fn hover_in(w: WidgetsState, x: f64, y: f64, ww: f64, hh: f64) -> bool {
+    if !w.hover_valid {
+        return false
+    }
+    w.hover_x >= x && w.hover_x < x + ww && w.hover_y >= y && w.hover_y < y + hh
+}
+
+priv fn button_width(label: str) -> f64 {
+    let approx = label.len().to_f64() * 8.4 + 20.0
+    if approx < 30.0 {
+        30.0
+    } else {
+        approx
+    }
+}
+
+priv fn collapse_ws(text: str) -> str {
+    let words = std.text.split_whitespace(text)
+    if words.is_empty() {
+        return ""
+    }
+    std.text.join(words, " ")
+}
+
+priv fn pad_label(text: str, width: u64) -> str {
+    let out = text.clone()
+    while out.len() < width {
+        out.push(" ")
+    }
+    out
+}
+
+priv fn wrap_lines(text: str, max_chars: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    let limit = if max_chars < 1u64 { 1u64 } else { max_chars }
+    for para in std.text.split(text, "\n") {
+        let words = std.text.split_whitespace(para)
+        if words.is_empty() {
+            out.push("")
+            continue
+        }
+        let line = std.text.with_capacity(limit + 2u64)
+        for word in words {
+            if word.len() <= limit {
+                if line.len() == 0u64 {
+                    line.push(word)
+                } else if line.len() + 1u64 + word.len() <= limit {
+                    line.push(" ")
+                    line.push(word)
+                } else {
+                    out.push(line.clone())
+                    line.clear()
+                    line.push(word)
+                }
+            } else {
+                if line.len() > 0u64 {
+                    out.push(line.clone())
+                    line.clear()
+                }
+                let at = 0u64
+                while at < word.len() {
+                    let end = std.num.min<u64>(word.len(), at + limit)
+                    let cut = word.floor_char_boundary(end)
+                    if cut <= at {
+                        let c = at + 1u64
+                        while c < word.len() && !word.is_char_boundary(c) {
+                            c += 1u64
+                        }
+                        cut = c
+                    }
+                    out.push(word[at..cut].clone())
+                    at = cut
+                }
+            }
+        }
+        if line.len() > 0u64 {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+// ---------- timer ----------
+
+pub fn widgets.init(now_ms: i64) -> WidgetsState {
+    WidgetsState {
+        on_break: false,
+        remaining: 1500i64,
+        deadline_ms: 0i64,
+        clips: Vec.new<str>(),
+        capture: true,
+        watcher_failed: false,
+        mic_available: false,
+        mic_description: "",
+        mic_muted: false,
+        recording: false,
+        player: .None,
+        notifications: Vec.new<NotificationItem>(),
+        notifications_dnd: .None,
+        notifications_failed: false,
+        popup_page: "",
+        menu_pages: default_menu_pages(),
+        last_now_ms: now_ms,
+        last_tick_ms: now_ms,
+        changed: false,
+    }
+}
+
+/// Copies the data module's authoritative microphone state into WidgetsState.
+/// Main should call this each tick after data.tick so bar and Microphone page stay current.
+pub fn widgets.sync_data(mut w: WidgetsState, d: SystemData) {
+    let before = (w.mic_available, w.mic_description.clone(), w.mic_muted, w.recording)
+    w.mic_available = d.audio.mic_available
+    w.mic_description = d.audio.mic_description.clone()
+    if w.mic_hold_until_ms == 0i64 || w.last_now_ms >= w.mic_hold_until_ms {
+        w.mic_muted = d.audio.mic_muted
+    }
+    w.recording = d.audio.recording
+    if before.0 != w.mic_available || before.1 != w.mic_description || before.2 != w.mic_muted || before.3 != w.recording {
+        w.changed = true
+    }
+}
+
+pub fn widgets.timer_running(w: WidgetsState) -> bool {
+    w.deadline_ms > 0i64
+}
+
+pub fn widgets.duration(seconds: i64) -> str {
+    let n = if seconds < 0i64 { 0i64 } else { seconds }
+    let mins = n / 60i64
+    let secs = n % 60i64
+    if secs < 10i64 {
+        "${mins}:0${secs}"
+    } else {
+        "${mins}:${secs}"
+    }
+}
+
+pub fn widgets.countdown(w: WidgetsState) -> str {
+    widgets.duration(w.remaining)
+}
+
+pub fn widgets.toggle_timer(mut w: WidgetsState, now_ms: i64) {
+    if w.deadline_ms > 0i64 {
+        w.deadline_ms = 0i64
+    } else {
+        let rem = if w.remaining < 0i64 { 0i64 } else { w.remaining }
+        w.deadline_ms = now_ms + rem * 1000i64
+    }
+    w.changed = true
+}
+
+pub fn widgets.reset_timer(mut w: WidgetsState, break_: bool) {
+    w.deadline_ms = 0i64
+    w.on_break = break_
+    w.remaining = if break_ { 300i64 } else { 1500i64 }
+    w.changed = true
+}
+
+// ---------- clipboard ----------
+
+priv fn clip_valid(text: str) -> bool {
+    if text.is_empty() || text.len() > MAX_CLIP_BYTES {
+        return false
+    }
+    !text.trim().is_empty()
+}
+
+priv fn clip_add(mut w: WidgetsState, text: str) {
+    if !clip_valid(text) {
+        return
+    }
+    let next = Vec.new<str>()
+    next.push(text.clone())
+    for old in w.clips {
+        if old != text && next.len() < MAX_CLIPS {
+            next.push(old.clone())
+        }
+    }
+    w.clips = next
+    if w.clip_scroll > max_clip_scroll(w) {
+        w.clip_scroll = max_clip_scroll(w)
+    }
+    w.changed = true
+}
+
+pub fn widgets.toggle_capture(mut w: WidgetsState) {
+    w.capture = !w.capture
+    if w.capture {
+        w.watcher_failed = false
+    }
+    w.clip_pending = ""
+    w.clip_discard = false
+    w.changed = true
+}
+
+pub fn widgets.clear_clips(mut w: WidgetsState) {
+    w.clips.clear()
+    w.clip_scroll = 0u64
+    w.clip_pending = ""
+    w.clip_discard = true
+    w.changed = true
+}
+
+priv fn contains_fold(haystack: str, needle: str) -> bool {
+    if needle.is_empty() {
+        return true
+    }
+    std.text.contains(std.text.lower(haystack), std.text.lower(needle))
+}
+
+priv fn filtered_clips(w: WidgetsState) -> Vec<str> {
+    let out = Vec.new<str>()
+    for item in w.clips {
+        if contains_fold(item, w.clip_search) {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+priv fn max_clip_scroll(w: WidgetsState) -> u64 {
+    let count = filtered_clips(w).len()
+    if count > 7u64 {
+        count - 7u64
+    } else {
+        0u64
+    }
+}
+
+priv fn watch_script() -> str {
+    "import os,sys,json\nif os.getenv('CLIPBOARD_STATE')=='data':\n    d=sys.stdin.buffer.read(16385)\n    if len(d)<=16384:\n        t=d.decode('utf-8','replace')\n        if t.strip():\n            try:\n                sys.stdout.write(json.dumps(t)+'\\n')\n                sys.stdout.flush()\n            except BrokenPipeError:\n                os._exit(0)\n"
+}
+
+priv fn watch_wrapper() -> str {
+    "command -v wl-paste >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1 || exit 1; exec 3<&0; wl-paste --type text --watch python3 -u -c \"$$1\" </dev/null 3<&- & w=$$!; ( cat <&3 >/dev/null; kill -TERM \"$$w\" 2>/dev/null ) & g=$$!; wait \"$$w\"; rc=$$?; kill -TERM \"$$g\" 2>/dev/null; exit \"$$rc\""
+}
+
+priv fn decode_clip_line(line: str) -> Option<str> {
+    let bytes = std.bytes.of_str(line)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let value: str = cur.as_str() catch { std.json.Bad { .. } => return .None }
+    .Some(value.clone())
+}
+
+priv struct ClipRead {
+    data: std.bytes.Bytes
+    eof: bool
+    exited: bool
+    failed: bool
+}
+
+priv fn clip_read_child(mut c: std.sys.IoChild) -> ClipRead {
+    let out = std.bytes.Bytes.new()
+    let eof = false
+    let failed = false
+    let total = 0u64
+    loop {
+        if total >= CLIP_READ_BUDGET { break }
+        let n = c.read_stdout_within(mut out, 0u64) catch { err => {
+            if err.kind == .TimedOut || err.kind == .WouldBlock { break }
+            if err.kind == .BrokenPipe { eof = true; break }
+            failed = true
+            break
+        } }
+        if n == 0u64 { eof = true; break }
+        total += n
+    }
+    let exited = false
+    let wait_opt = c.try_wait() catch { std.sys.IoError { .. } => { failed = true; .None } }
+    if wait_opt is .Some(_) { exited = true }
+    ClipRead { data: out, eof, exited, failed }
+}
+
+priv fn clip_read(w: WidgetsState) -> ClipRead {
+    if w.clip_child == 0u64 {
+        return ClipRead { data: std.bytes.Bytes.new(), eof: false, exited: false, failed: true }
+    }
+    match std.hot.try_with_box_mut(w.clip_child, |mut c: std.sys.IoChild| -> ClipRead {
+        return clip_read_child(mut c)
+    }) {
+        .Some(r) => r,
+        .None => ClipRead { data: std.bytes.Bytes.new(), eof: false, exited: false, failed: true }
+    }
+}
+
+priv fn clip_stop(mut w: WidgetsState) needs { std.sys.Process } {
+    if w.clip_child != 0u64 {
+        let raw = w.clip_child
+        w.clip_child = 0u64
+        let child: Option<std.sys.IoChild> = std.hot.try_box_into_inner<std.sys.IoChild>(raw)
+        match move child {
+            .Some(c) => c.abort(),
+            .None => {}
+        }
+    }
+    w.watcher_pid = 0u64
+    w.clip_pending = ""
+}
+
+priv fn clip_spawn(mut w: WidgetsState) needs { std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, watch_wrapper())
+    std.sys.arg(mut cmd, "sh")
+    std.sys.arg(mut cmd, watch_script())
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch { std.sys.IoError { .. } => {
+        w.watcher_failed = true
+        w.watcher_pid = 0u64
+        w.changed = true
+        return
+    } }
+    let pid = child.pid()
+    let raw = match std.hot.try_box_new<std.sys.IoChild>(child) {
+        .Ok(r) => r,
+        .Err(c) => {
+            c.abort()
+            w.watcher_failed = true
+            w.watcher_pid = 0u64
+            w.changed = true
+            return
+        }
+    }
+    w.clip_child = raw
+    w.watcher_pid = pid.to_u64()
+    w.watcher_failed = false
+    w.clip_pending = ""
+    w.clip_discard = false
+}
+
+priv fn clip_ingest(mut w: WidgetsState, chunk: str) -> bool {
+    let at = 0u64
+    while at < chunk.len() {
+        let slice = chunk[at..chunk.len()]
+        let line_end = slice.find("\n") catch { std.NotFound { .. } => slice.len() }
+        if line_end < slice.len() {
+            if w.clip_pending.len() + line_end > MAX_CLIP_FRAME_BYTES {
+                w.clip_pending = ""
+                return false
+            }
+            w.clip_pending.push(slice[0..line_end])
+            let line = w.clip_pending.clone()
+            w.clip_pending = ""
+            let trimmed = line.trim()
+            if !trimmed.is_empty() {
+                if decode_clip_line(trimmed) is .Some(value) {
+                    clip_add(mut w, value)
+                }
+            }
+            at += line_end + 1u64
+        } else {
+            if w.clip_pending.len() + slice.len() > MAX_CLIP_FRAME_BYTES {
+                w.clip_pending = ""
+                return false
+            }
+            w.clip_pending.push(slice)
+            break
+        }
+    }
+    true
+}
+
+// ---------- notifications parsing ----------
+
+priv fn json_prop_str(obj: std.json.Cursor, key: str) -> str {
+    let field: Option<std.json.Cursor> = obj.opt_field(key) catch { std.json.Bad { .. } => .None }
+    if field is .Some(f) {
+        let data: Option<std.json.Cursor> = f.opt_field("data") catch { std.json.Bad { .. } => .None }
+        if data is .Some(dv) {
+            let s: str = dv.as_str() catch { std.json.Bad { .. } => return "" }
+            return s.clone()
+        }
+    }
+    ""
+}
+
+priv fn parse_dunst_history(text: str) -> Option<Vec<NotificationItem>> {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let data = root.field("data") catch { std.json.Bad { .. } => return .None }
+    let first = data.index(0u64) catch { std.json.Bad { .. } => return .None }
+    let items = Vec.new<NotificationItem>()
+    let it = first
+    loop {
+        let next = it.next_elem() catch { std.json.Bad { .. } => return .None }
+        if next is .Some(node) {
+            items.push(NotificationItem {
+                appname: json_prop_str(node, "appname"),
+                summary: json_prop_str(node, "summary"),
+                body: json_prop_str(node, "body"),
+            })
+        } else {
+            break
+        }
+    }
+    .Some(items)
+}
+
+priv fn parse_dunst_paused(text: str) -> Option<bool> {
+    let t = text.trim()
+    if t == "true" {
+        .Some(true)
+    } else if t == "false" {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+// ---------- process capture ----------
+
+priv fn run_capture(program: str, args: Vec<str>, timeout_ms: u64) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.timeout(mut cmd, timeout_ms * 1_000_000u64)
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return .None,
+        std.sys.Nonzero { .. } => return .None,
+    }
+    .Some(out.stdout)
+}
+
+priv fn refresh_notifications(mut w: WidgetsState) needs { std.sys.Process } {
+    if run_capture("dunstctl", ["history"], 400u64) is .Some(history) {
+        if parse_dunst_history(history) is .Some(items) {
+            w.notifications = items
+            w.notifications_failed = false
+        } else {
+            w.notifications_failed = true
+        }
+    } else {
+        w.notifications_failed = true
+    }
+    if run_capture("dunstctl", ["is-paused"], 400u64) is .Some(paused) {
+        w.notifications_dnd = parse_dunst_paused(paused)
+    } else {
+        w.notifications_dnd = .None
+    }
+    w.changed = true
+}
+
+// ---------- media parsing / ticking ----------
+
+priv fn player_from_line(line: str) -> Option<PlayerInfo> {
+    let fields = std.text.split(line, "\t")
+    if fields.len() < 6u64 {
+        return .None
+    }
+    let status = fields[0].trim()
+    let artist = fields[1].clone()
+    let title = fields[2].clone()
+    let length_us = parse_u64_safe(fields[3])
+    let position_us = parse_u64_safe(fields[4])
+    let name = fields[5].trim()
+    let instance_field = if fields.len() >= 7u64 { fields[6].trim() } else { "" }
+    let instance = if instance_field.is_empty() { name.clone() } else { instance_field.clone() }
+    let length_ms = length_us / 1000u64
+    let position_ms = position_us / 1000u64
+    let playing = status == "Playing"
+    .Some(PlayerInfo {
+        identity: name.clone(),
+        instance,
+        track_title: title,
+        track_artist: artist,
+        is_playing: playing,
+        can_seek: length_ms > 0u64,
+        can_go_previous: true,
+        can_go_next: true,
+        can_play: true,
+        can_pause: true,
+        can_toggle_playing: true,
+        position_ms,
+        length_ms,
+    })
+}
+
+priv fn parse_player_lines(text: str) -> Option<PlayerInfo> {
+    let first_line = std.text.with_capacity(64u64)
+    let playing_line = std.text.with_capacity(64u64)
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue
+        }
+        if first_line.len() == 0u64 {
+            first_line.push(line.trim())
+        }
+        let status = player_status_of(line)
+        if status == "Playing" && playing_line.len() == 0u64 {
+            playing_line.push(line.trim())
+        }
+    }
+    if playing_line.len() > 0u64 {
+        player_from_line(playing_line)
+    } else if first_line.len() > 0u64 {
+        player_from_line(first_line)
+    } else {
+        .None
+    }
+}
+
+priv fn player_status_of(line: str) -> str {
+    let fields = std.text.split(line, "\t")
+    if fields.len() == 0u64 {
+        ""
+    } else {
+        fields[0].trim().clone()
+    }
+}
+
+priv fn media_refresh_interval(w: WidgetsState) -> i64 {
+    if w.popup_page == "Media" { 600i64 } else if w.player is .None { 2000i64 } else { 1000i64 }
+}
+
+priv fn media_metadata_args() -> Vec<str> {
+    let args = Vec.new<str>()
+    args.push("-s")
+    args.push("--all-players")
+    args.push("metadata")
+    args.push("--format")
+    args.push("{{status}}\t{{artist}}\t{{title}}\t{{mpris:length}}\t{{position}}\t{{playerName}}\t{{playerInstance}}")
+    args
+}
+
+priv fn toggle_enabled(is_playing: bool, can_play: bool, can_pause: bool) -> bool {
+    if is_playing { can_pause } else { can_play }
+}
+
+priv fn apply_player_info(mut w: WidgetsState, move p: PlayerInfo) {
+    let old_instance = w.player_instance.clone()
+    let same = !old_instance.is_empty() && p.instance == old_instance
+    let caps = match w.player {
+        .Some(o) => (o.can_go_previous, o.can_go_next, o.can_play, o.can_pause, o.can_seek),
+        .None => (false, false, false, false, false),
+    }
+    if !same {
+        w.media_caps_next_ms = 0i64
+    }
+    let next = if same {
+        let toggle = toggle_enabled(p.is_playing, caps.2, caps.3)
+        PlayerInfo {
+            can_go_previous: caps.0,
+            can_go_next: caps.1,
+            can_play: caps.2,
+            can_pause: caps.3,
+            can_seek: caps.4,
+            can_toggle_playing: toggle,
+            ..p
+        }
+    } else {
+        p
+    }
+    w.player_name = next.identity.clone()
+    w.player_instance = next.instance.clone()
+    w.player = .Some(next)
+}
+
+priv fn clear_player(mut w: WidgetsState) {
+    w.player = .None
+    w.player_name = ""
+    w.player_instance = ""
+    w.media_caps_next_ms = 0i64
+}
+
+priv fn refresh_media(mut w: WidgetsState, now_ms: i64) needs { std.sys.Process } {
+    let out = run_capture("playerctl", media_metadata_args(), 400u64)
+    if out is .Some(text) {
+        if parse_player_lines(text) is .Some(p) {
+            apply_player_info(mut w, move p)
+        } else {
+            clear_player(mut w)
+        }
+    } else {
+        clear_player(mut w)
+    }
+    w.media_next_ms = now_ms + media_refresh_interval(w)
+}
+
+priv fn json_prop_bool(obj: std.json.Cursor, key: str, fallback: bool) -> bool {
+    let field: Option<std.json.Cursor> = obj.opt_field(key) catch { std.json.Bad { .. } => return fallback }
+    if field is .Some(f) {
+        let data: Option<std.json.Cursor> = f.opt_field("data") catch { std.json.Bad { .. } => return fallback }
+        if data is .Some(dv) {
+            return dv.as_bool() catch { std.json.Bad { .. } => fallback }
+        }
+    }
+    fallback
+}
+
+priv fn parse_mpris_caps(text: str) -> Option<(bool, bool, bool, bool, bool)> {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let data = root.field("data") catch { std.json.Bad { .. } => return .None }
+    let obj = data.index(0u64) catch { std.json.Bad { .. } => return .None }
+    let prev = json_prop_bool(obj, "CanGoPrevious", false)
+    let next = json_prop_bool(obj, "CanGoNext", false)
+    let play = json_prop_bool(obj, "CanPlay", true)
+    let pause = json_prop_bool(obj, "CanPause", true)
+    let control = json_prop_bool(obj, "CanControl", true)
+    let seek = json_prop_bool(obj, "CanSeek", false)
+    .Some((control && prev, control && next, control && play, control && pause, control && seek))
+}
+
+priv fn mpris_bus_name(instance: str) -> str {
+    let bus = "org.mpris.MediaPlayer2."
+    bus.push(instance)
+    bus
+}
+
+priv fn caps_query_args(instance: str) -> Vec<str> {
+    let args = Vec.new<str>()
+    args.push("--user")
+    args.push("--json=short")
+    args.push("call")
+    args.push(mpris_bus_name(instance))
+    args.push("/org/mpris/MediaPlayer2")
+    args.push("org.freedesktop.DBus.Properties")
+    args.push("GetAll")
+    args.push("s")
+    args.push("org.mpris.MediaPlayer2.Player")
+    args
+}
+
+priv fn apply_player_caps(mut w: WidgetsState, target_instance: str, caps: (bool, bool, bool, bool, bool)) -> bool {
+    if target_instance.is_empty() || w.player_instance != target_instance {
+        return false
+    }
+    let old = std.mem.take(mut w.player)
+    match move old {
+        .Some(p) => {
+            let toggle = toggle_enabled(p.is_playing, caps.2, caps.3)
+            w.player = .Some(PlayerInfo {
+                can_go_previous: caps.0,
+                can_go_next: caps.1,
+                can_play: caps.2,
+                can_pause: caps.3,
+                can_seek: caps.4,
+                can_toggle_playing: toggle,
+                ..p
+            })
+            true
+        }
+        .None => false,
+    }
+}
+
+priv fn refresh_player_caps(mut w: WidgetsState, now_ms: i64) needs { std.sys.Process } {
+    w.media_caps_next_ms = now_ms + MEDIA_CAPS_INTERVAL_MS
+    let target = w.player_instance.clone()
+    if target.is_empty() {
+        return
+    }
+    let caps = run_capture("busctl", caps_query_args(target), 400u64)
+    if caps is .Some(text) {
+        if parse_mpris_caps(text) is .Some(c) {
+            let _ = apply_player_caps(mut w, target, c)
+        }
+    }
+}
+
+priv fn player_length_ms(w: WidgetsState) -> u64 {
+    match w.player {
+        .Some(p) => p.length_ms
+        .None => 0u64
+    }
+}
+
+priv fn player_position_ms(w: WidgetsState) -> u64 {
+    match w.player {
+        .Some(p) => p.position_ms
+        .None => 0u64
+    }
+}
+
+priv fn player_is_playing(w: WidgetsState) -> bool {
+    match w.player {
+        .Some(p) => p.is_playing
+        .None => false
+    }
+}
+
+priv fn set_player_position(mut w: WidgetsState, ms: u64) {
+    let old = std.mem.take(mut w.player)
+    match move old {
+        .Some(p) => {
+            let len = p.length_ms
+            let clamped = if len > 0u64 && ms > len { len } else { ms }
+            w.player = .Some(PlayerInfo { position_ms: clamped, ..p })
+        }
+        .None => {}
+    }
+}
+
+priv fn advance_player_clock(mut w: WidgetsState, dt: i64) {
+    if dt <= 0i64 || w.media_dragging || !player_is_playing(w) {
+        return
+    }
+    let old = std.mem.take(mut w.player)
+    match move old {
+        .Some(p) => {
+            let next = p.position_ms.saturating_add(dt.to_u64())
+            if p.length_ms > 0u64 && next > p.length_ms {
+                next = p.length_ms
+            }
+            w.player = .Some(PlayerInfo { position_ms: next, ..p })
+        }
+        .None => {}
+    }
+}
+
+pub fn widgets.player_action_args(instance: str, action: str) -> Vec<str> {
+    let args = Vec.new<str>()
+    if !instance.is_empty() {
+        args.push("-p")
+        args.push(instance.clone())
+    }
+    args.push(action.clone())
+    args
+}
+
+priv fn player_seek_args(instance: str, pos_ms: u64) -> Vec<str> {
+    let args = widgets.player_action_args(instance, "position")
+    args.push(seek_seconds_text(pos_ms))
+    args
+}
+
+priv fn hold_media_until(mut w: WidgetsState, now_ms: i64, duration_ms: i64) {
+    let until = now_ms + duration_ms
+    if until > w.media_hold_until_ms {
+        w.media_hold_until_ms = until
+    }
+}
+
+// ---------- menu / summaries ----------
+
+pub fn widgets.summary(w: WidgetsState, d: SystemData, page: str) -> str {
+    match page {
+        "Hardware" => "CPU ${opt_u8_percent(d.cpu)}",
+        "Network" => if d.net_interface.is_empty() { "—" } else { d.net_interface.clone() },
+        "Media" => match w.player {
+            .Some(p) => if p.identity.is_empty() { "No player" } else { p.identity.clone() },
+            .None => "No player",
+        },
+        "Focus timer" => {
+            let prefix = if w.on_break { "Break " } else { "" }
+            "${prefix}${widgets.countdown(w)}"
+        },
+        "Microphone" => if !w.mic_available {
+            "Unavailable"
+        } else if w.mic_muted {
+            "Muted"
+        } else if w.recording {
+            "Recording"
+        } else {
+            "Idle"
+        },
+        "Clipboard" => if w.watcher_failed {
+            "Unavailable"
+        } else if w.capture {
+            "${w.clips.len()} saved"
+        } else {
+            "Paused"
+        },
+        _ => "",
+    }
+}
+
+// ---------- layout helpers ----------
+
+priv fn menu_rect(index: u64) -> Rect {
+    Rect { x: CONTENT_X, y: CONTENT_Y + index.to_f64() * ENTRY_H, w: CONTENT_W, h: ENTRY_H }
+}
+
+priv fn back_rect() -> Rect {
+    Rect { x: 14.0, y: 14.0, w: 70.0, h: 26.0 }
+}
+
+priv fn close_rect() -> Rect {
+    Rect { x: 306.0, y: 14.0, w: 30.0, h: 26.0 }
+}
+
+priv fn sorted_temp_labels(d: SystemData) -> Vec<str> {
+    let labels = Vec.new<str>()
+    for t in d.temperatures {
+        labels.push(t.label.clone())
+    }
+    labels.sort()
+    labels
+}
+
+priv fn temp_celsius(d: SystemData, label: str) -> i64 {
+    for t in d.temperatures {
+        if t.label == label {
+            return t.celsius
+        }
+    }
+    0i64
+}
+
+priv fn hardware_grid_h(count: u64) -> f64 {
+    if count == 0u64 {
+        return LINE_H
+    }
+    let rows = (count + 1u64) / 2u64
+    rows.to_f64() * LINE_H + (rows - 1u64).to_f64() * 8.0
+}
+
+priv fn hardware_height(d: SystemData) -> f64 {
+    let count = d.temperatures.len()
+    324.0 + hardware_grid_h(count)
+}
+
+priv fn network_button_rect(d: SystemData) -> Rect {
+    let y = 233.0
+    let by = y
+    if d.net_addresses.len() > 0u64 {
+        by += d.net_addresses.len().to_f64() * LINE_H + 12.0
+    }
+    let label = "Edit connections"
+    Rect { x: CONTENT_X, y: by, w: button_width(label), h: BTN_H }
+}
+
+priv fn network_height(d: SystemData) -> f64 {
+    let b = network_button_rect(d)
+    b.y + b.h + PAD
+}
+
+priv fn media_height(w: WidgetsState) -> f64 {
+    if w.player.is_none() {
+        127.0
+    } else if player_length_ms(w) > 0u64 {
+        233.0
+    } else {
+        165.0
+    }
+}
+
+priv fn media_slider_rect() -> Rect {
+    Rect { x: CONTENT_X, y: 125.0, w: CONTENT_W, h: 26.0 }
+}
+
+// Layout is driven by the caller's player; these fixed rects are computed with y passed in.
+priv fn media_prev_rect_at(y: f64) -> Rect {
+    Rect { x: 56.0, y, w: 88.0, h: BTN_H }
+}
+
+priv fn media_play_rect_at(y: f64) -> Rect {
+    Rect { x: 152.0, y, w: 70.0, h: BTN_H }
+}
+
+priv fn media_next_rect_at(y: f64) -> Rect {
+    Rect { x: 230.0, y, w: 64.0, h: BTN_H }
+}
+
+priv fn media_controls_y(w: WidgetsState) -> f64 {
+    if player_length_ms(w) > 0u64 { 193.0 } else { 125.0 }
+}
+
+priv fn microphone_desc_lines(w: WidgetsState) -> Vec<str> {
+    let desc = if w.mic_description.is_empty() { "No input device" } else { w.mic_description.clone() }
+    wrap_lines(desc, WRAP_COLS)
+}
+
+priv fn microphone_state_y(w: WidgetsState) -> f64 {
+    CONTENT_Y + microphone_desc_lines(w).len().to_f64() * LINE_H + 12.0
+}
+
+priv fn microphone_button_rect(w: WidgetsState) -> Rect {
+    let label = if w.mic_muted { "Unmute" } else { "Mute" }
+    Rect { x: CONTENT_X, y: microphone_state_y(w) + LINE_H + 12.0, w: button_width(label), h: BTN_H }
+}
+
+priv fn microphone_height(w: WidgetsState) -> f64 {
+    let state_y = microphone_state_y(w)
+    if w.mic_available {
+        let b = microphone_button_rect(w)
+        b.y + b.h + PAD
+    } else {
+        state_y + LINE_H + PAD
+    }
+}
+
+priv fn clipboard_search_rect() -> Rect {
+    Rect { x: CONTENT_X, y: CONTENT_Y, w: CONTENT_W, h: 34.0 }
+}
+
+priv fn clipboard_list_rect(w: WidgetsState) -> Rect {
+    let count = filtered_clips(w).len()
+    let rows = std.num.min<u64>(count, 7u64)
+    Rect { x: CONTENT_X, y: 109.0, w: CONTENT_W, h: rows.to_f64() * ENTRY_H }
+}
+
+priv fn clipboard_empty_visible(w: WidgetsState) -> bool {
+    filtered_clips(w).len() == 0u64 || w.watcher_failed
+}
+
+priv fn clipboard_empty_y(w: WidgetsState) -> f64 {
+    let list = clipboard_list_rect(w)
+    list.y + list.h + 10.0
+}
+
+priv fn clipboard_row_y(w: WidgetsState) -> f64 {
+    let list = clipboard_list_rect(w)
+    if clipboard_empty_visible(w) {
+        clipboard_empty_y(w) + LINE_H + 10.0
+    } else {
+        list.y + list.h + 10.0
+    }
+}
+
+priv fn clipboard_pause_rect(w: WidgetsState) -> Rect {
+    let label = if w.capture { "Pause history" } else { "Resume history" }
+    Rect { x: CONTENT_X, y: clipboard_row_y(w), w: button_width(label), h: BTN_H }
+}
+
+priv fn clipboard_clear_rect(w: WidgetsState) -> Rect {
+    let p = clipboard_pause_rect(w)
+    let label = "Clear history"
+    Rect { x: p.x + p.w, y: p.y, w: button_width(label), h: BTN_H }
+}
+
+priv fn clipboard_height(w: WidgetsState) -> f64 {
+    clipboard_row_y(w) + BTN_H + PAD
+}
+
+priv fn notif_entry_rect() -> Rect {
+    Rect { x: CONTENT_X, y: CONTENT_Y, w: CONTENT_W, h: ENTRY_H }
+}
+
+priv fn notif_appname(item: NotificationItem) -> str {
+    if item.appname.is_empty() {
+        "Notification"
+    } else {
+        item.appname.clone()
+    }
+}
+
+priv fn notif_summary_lines(item: NotificationItem) -> Vec<str> {
+    wrap_lines(item.summary, WRAP_COLS)
+}
+
+priv fn notif_body_lines(item: NotificationItem) -> Vec<str> {
+    if item.body.is_empty() {
+        Vec.new<str>()
+    } else {
+        wrap_lines(item.body, WRAP_COLS)
+    }
+}
+
+priv fn notif_item_height(item: NotificationItem) -> f64 {
+    let summary = notif_summary_lines(item)
+    let h = LINE_H + 3.0 + summary.len().to_f64() * LINE_H
+    let body = notif_body_lines(item)
+    if body.len() > 0u64 {
+        h += 3.0 + body.len().to_f64() * LINE_H
+    }
+    h
+}
+
+priv fn notif_content_height(w: WidgetsState) -> f64 {
+    if w.notifications.is_empty() {
+        return 0.0
+    }
+    let total = 0.0
+    let count = w.notifications.len()
+    for i in 0..count {
+        if w.notifications.get_view(i) is .Some(item) {
+            total += notif_item_height(item.clone()) + if i + 1u64 < count { 12.0 } else { 0.0 }
+        }
+    }
+    total
+}
+
+priv fn notif_empty_visible(w: WidgetsState) -> bool {
+    w.notifications.is_empty()
+}
+
+priv fn notif_list_y(w: WidgetsState) -> f64 {
+    if notif_empty_visible(w) {
+        137.0
+    } else {
+        109.0
+    }
+}
+
+priv fn notif_list_height(w: WidgetsState) -> f64 {
+    let content = notif_content_height(w)
+    if content > 320.0 { 320.0 } else { content }
+}
+
+priv fn notifications_height(w: WidgetsState) -> f64 {
+    notif_list_y(w) + notif_list_height(w) + PAD
+}
+
+pub fn widgets.popup_height(w: WidgetsState, d: SystemData, page: str) -> f64 {
+    match page {
+        "Hardware" => hardware_height(d),
+        "Network" => network_height(d),
+        "Media" => media_height(w),
+        "Focus timer" => 189.0,
+        "Microphone" => microphone_height(w),
+        "Clipboard" => clipboard_height(w),
+        "Notifications" => notifications_height(w),
+        _ => 79.0 + w.menu_pages.len().to_f64() * ENTRY_H,
+    }
+}
+
+// ---------- drawing ----------
+
+priv fn draw_button(p: Painter, theme: Theme, x: f64, y: f64, w: f64, h: f64, label: str, selected: bool, enabled: bool, hovered: bool) needs { UiC } {
+    if selected {
+        ui.rect(p, x, y, w, h, theme.selected)
+    } else if hovered && enabled {
+        ui.rect(p, x, y, w, h, theme.hover)
+    }
+    let color = if enabled { theme.text } else { theme.dim }
+    let tw = ui.text_width(p, theme, label, theme.font_size, false, false)
+    if tw > w - 8.0 {
+        let _ = ui.text_elide(p, theme, x + 4.0, y + 4.0, w - 8.0, label, theme.font_size, color, false, false)
+    } else {
+        let th = ui.text_height(p, theme, label, theme.font_size, false, false)
+        let _ = ui.text(p, theme, x + (w - tw) / 2.0, y + (h - th) / 2.0, label, theme.font_size, color, false, false)
+    }
+}
+
+priv fn draw_center_text(p: Painter, theme: Theme, cy: f64, text: str, size: f64, color: Color, bold: bool) needs { UiC } {
+    let tw = ui.text_width(p, theme, text, size, false, bold)
+    let _ = ui.text(p, theme, (POPUP_W - tw) / 2.0, cy, text, size, color, false, bold)
+}
+
+priv fn draw_header(p: Painter, w: WidgetsState, theme: Theme, page: str, ox: f64, oy: f64) needs { UiC } {
+    if !page.is_empty() {
+        let br = back_rect()
+        draw_button(p, theme, ox + br.x, oy + br.y, br.w, br.h, "‹ Back", false, true, hover_in(w, br.x, br.y, br.w, br.h))
+    }
+    let cr = close_rect()
+    draw_button(p, theme, ox + cr.x, oy + cr.y, cr.w, cr.h, "×", false, true, hover_in(w, cr.x, cr.y, cr.w, cr.h))
+    let title = if page.is_empty() { "Widgets" } else { page }
+    let tw = ui.text_width(p, theme, title, theme.font_size, false, true)
+    let th = ui.text_height(p, theme, title, theme.font_size, false, true)
+    ui.text(p, theme, ox + (POPUP_W - tw) / 2.0, oy + 14.0 + (26.0 - th) / 2.0, title, theme.font_size, theme.bright, false, true)
+    ui.rect(p, ox + CONTENT_X, oy + 52.0, CONTENT_W, 1.0, theme.border)
+}
+
+priv fn draw_entry(p: Painter, theme: Theme, x: f64, y: f64, w: f64, title: str, detail: str, hovered: bool) needs { UiC } {
+    if hovered {
+        ui.rect(p, x, y, w, ENTRY_H, theme.hover)
+    }
+    let detail_w = ui.text_width(p, theme, detail, theme.font_size, false, false)
+    let max_detail = w / 2.0
+    let dw = if detail_w > max_detail { max_detail } else { detail_w }
+    let title_w = w - dw - 26.0
+    ui.text_elide(p, theme, x + 8.0, y + 8.0, title_w, title, theme.font_size, theme.text, false, false)
+    if detail.len() > 0u64 {
+        let _ = ui.text_elide(p, theme, x + w - dw - 8.0, y + 8.0, max_detail, detail, theme.font_size, theme.secondary, false, false)
+    }
+}
+
+priv fn samples_of_cpu(d: SystemData) -> Vec<Option<f64>> {
+    let out = Vec.new<Option<f64>>()
+    for s in d.samples {
+        out.push(match s.cpu {
+            .Some(v) => .Some(v.to_f64())
+            .None => .None
+        })
+    }
+    out
+}
+
+priv fn samples_of_gpu(d: SystemData) -> Vec<Option<f64>> {
+    let out = Vec.new<Option<f64>>()
+    for s in d.samples {
+        out.push(match s.gpu {
+            .Some(v) => .Some(v.to_f64())
+            .None => .None
+        })
+    }
+    out
+}
+
+priv fn samples_of_memory(d: SystemData) -> Vec<Option<f64>> {
+    let out = Vec.new<Option<f64>>()
+    for s in d.samples {
+        out.push(match s.memory_percent {
+            .Some(v) => .Some(v.to_f64())
+            .None => .None
+        })
+    }
+    out
+}
+
+priv fn samples_of_net(d: SystemData, down: bool) -> Vec<Option<f64>> {
+    let out = Vec.new<Option<f64>>()
+    for s in d.samples {
+        let val = if down { s.down } else { s.up }
+        out.push(match val {
+            .Some(v) => .Some(v.to_f64())
+            .None => .None
+        })
+    }
+    out
+}
+
+priv fn net_ceiling(d: SystemData, down: bool) -> f64 {
+    let ceiling = 1024.0
+    for s in d.samples {
+        let val = if down { s.down } else { s.up }
+        if val is .Some(v) && v.to_f64() > ceiling {
+            ceiling = v.to_f64()
+        }
+    }
+    ceiling
+}
+
+priv fn draw_menu(p: Painter, w: WidgetsState, d: SystemData, theme: Theme, ox: f64, oy: f64) needs { UiC } {
+    for i in 0..w.menu_pages.len() {
+        let label = w.menu_pages[i]
+        let row = menu_rect(i)
+        let detail = "${widgets.summary(w, d, label)}  ›"
+        let selected = w.menu_index == i.to_i64()
+        draw_entry(p, theme, ox + row.x, oy + row.y, row.w, label, detail, selected || hover_in(w, row.x, row.y, row.w, row.h))
+    }
+}
+
+priv fn draw_hardware(p: Painter, _w: WidgetsState, d: SystemData, theme: Theme, ox: f64, oy: f64) needs { UiC } {
+    let y0 = CONTENT_Y
+    ui.meter(p, theme, Rect { x: ox + CONTENT_X, y: oy + y0, w: CONTENT_W, h: METER_H }, "CPU  ·  60s", opt_u8_percent(d.cpu), samples_of_cpu(d), 100.0)
+    ui.meter(p, theme, Rect { x: ox + CONTENT_X, y: oy + y0 + METER_STEP, w: CONTENT_W, h: METER_H }, "GPU  ·  60s", opt_u8_percent(d.gpu), samples_of_gpu(d), 100.0)
+    ui.meter(p, theme, Rect { x: ox + CONTENT_X, y: oy + y0 + 2.0 * METER_STEP, w: CONTENT_W, h: METER_H }, "Memory  ·  60s", opt_u8_percent(d.memory_percent), samples_of_memory(d), 100.0)
+    let heading_y = oy + 278.0
+    ui.text(p, theme, ox + CONTENT_X, heading_y, "Temperatures", theme.font_size, theme.secondary, false, false)
+    let labels = sorted_temp_labels(d)
+    let grid_y = oy + 310.0
+    if labels.len() == 0u64 {
+        let _ = ui.text(p, theme, ox + CONTENT_X, grid_y, "No temperature sensors available", theme.font_size, theme.text, false, false)
+        ()
+    } else {
+        for i in 0..labels.len() {
+            let label = labels[i]
+            let row = i / 2u64
+            let col = i % 2u64
+            let text = "${pad_label(label, 8u64)}${temp_celsius(d, label)} °C"
+            let x = ox + CONTENT_X + col.to_f64() * 162.0
+            let y = grid_y + row.to_f64() * (LINE_H + 8.0)
+            let _ = ui.text_elide(p, theme, x, y, 154.0, text, theme.font_size, theme.text, false, false)
+        }
+        ()
+    }
+}
+
+priv fn draw_network(p: Painter, w: WidgetsState, d: SystemData, theme: Theme, ox: f64, oy: f64) needs { UiC } {
+    let iface = if d.net_interface.is_empty() { "Ethernet" } else { d.net_interface.clone() }
+    let state = if d.net_state.is_empty() { "unavailable" } else { d.net_state.clone() }
+    ui.text_elide(p, theme, ox + CONTENT_X, oy + CONTENT_Y, CONTENT_W, "${iface} · ${state}", theme.font_size, theme.text, false, false)
+    let ceiling_down = net_ceiling(d, true)
+    let ceiling_up = net_ceiling(d, false)
+    ui.meter(p, theme, Rect { x: ox + CONTENT_X, y: oy + 95.0, w: CONTENT_W, h: METER_H }, "Download", opt_u64_rate(d.net_down), samples_of_net(d, true), ceiling_down)
+    ui.meter(p, theme, Rect { x: ox + CONTENT_X, y: oy + 164.0, w: CONTENT_W, h: METER_H }, "Upload", opt_u64_rate(d.net_up), samples_of_net(d, false), ceiling_up)
+    let y = 233.0
+    if d.net_addresses.len() > 0u64 {
+        for addr in d.net_addresses {
+            ui.text_elide(p, theme, ox + CONTENT_X, oy + y, CONTENT_W, addr, theme.font_size, theme.secondary, false, false)
+            y += LINE_H
+        }
+        y += 12.0
+    }
+    let br = network_button_rect(d)
+    draw_button(p, theme, ox + br.x, oy + br.y, br.w, br.h, "Edit connections", false, true, hover_in(w, br.x, br.y, br.w, br.h))
+}
+
+priv fn draw_slider(p: Painter, theme: Theme, rect: Rect, ratio: f64, enabled: bool, dragging: bool) needs { UiC } {
+    let track_y = rect.y + 13.0 - 1.5
+    let track = if enabled { theme.attention } else { theme.hover }
+    ui.rect(p, rect.x, track_y, rect.w, 3.0, track)
+    let fill_w = clamp01(ratio) * rect.w
+    if fill_w > 0.0 {
+        ui.rect(p, rect.x, track_y, fill_w, 3.0, if enabled { theme.text } else { theme.dim })
+    }
+    let handle_w = 8.0
+    let handle_x = rect.x + clamp01(ratio) * (rect.w - handle_w)
+    let handle_y = rect.y + 5.0
+    let color = if !enabled { theme.dim } else if dragging { theme.bright } else { theme.text }
+    ui.rect(p, handle_x, handle_y, handle_w, 16.0, color)
+}
+
+priv fn draw_media(p: Painter, w: WidgetsState, _d: SystemData, theme: Theme, ox: f64, oy: f64) needs { UiC } {
+    match w.player {
+        .None => {
+            let _ = ui.text_elide(p, theme, ox + CONTENT_X, oy + CONTENT_Y, CONTENT_W, "No media player active", theme.font_size, theme.bright, false, false)
+            let _ = ui.text_elide(p, theme, ox + CONTENT_X, oy + 95.0, CONTENT_W, "Open an MPRIS-compatible player.", theme.font_size, theme.secondary, false, false)
+            ()
+        }
+        .Some(pinfo) => {
+            let title = if pinfo.track_title.is_empty() {
+                if pinfo.identity.is_empty() { "No media player active" } else { pinfo.identity.clone() }
+            } else {
+                pinfo.track_title.clone()
+            }
+            let artist = if pinfo.track_artist.is_empty() {
+                if pinfo.identity.is_empty() { "Open an MPRIS-compatible player." } else { pinfo.identity.clone() }
+            } else {
+                pinfo.track_artist.clone()
+            }
+            let _ = ui.text_elide(p, theme, ox + CONTENT_X, oy + CONTENT_Y, CONTENT_W, title, theme.font_size, theme.bright, false, false)
+            let _ = ui.text_elide(p, theme, ox + CONTENT_X, oy + 95.0, CONTENT_W, artist, theme.font_size, theme.secondary, false, false)
+            let controls_y: f64 = 125.0
+            if pinfo.length_ms > 0u64 {
+                let sr = media_slider_rect()
+                let ratio = pinfo.position_ms.to_f64() / pinfo.length_ms.to_f64()
+                draw_slider(p, theme, Rect { x: ox + sr.x, y: oy + sr.y, w: sr.w, h: sr.h }, ratio, pinfo.can_seek, w.media_dragging)
+                let pos = widgets.duration(pinfo.position_ms.to_i64() / 1000i64)
+                let len = widgets.duration(pinfo.length_ms.to_i64() / 1000i64)
+                let _ = ui.text(p, theme, ox + CONTENT_X, oy + 163.0, "${pos} / ${len}", theme.font_size, theme.text, false, false)
+                controls_y = 193.0
+            }
+            let pr = media_prev_rect_at(controls_y)
+            let mr = media_play_rect_at(controls_y)
+            let nr = media_next_rect_at(controls_y)
+            draw_button(p, theme, ox + pr.x, oy + pr.y, pr.w, pr.h, "Previous", false, pinfo.can_go_previous, hover_in(w, pr.x, pr.y, pr.w, pr.h))
+            let play_label = if pinfo.is_playing { "Pause" } else { "Play" }
+            draw_button(p, theme, ox + mr.x, oy + mr.y, mr.w, mr.h, play_label, false, pinfo.can_toggle_playing, hover_in(w, mr.x, mr.y, mr.w, mr.h))
+            draw_button(p, theme, ox + nr.x, oy + nr.y, nr.w, nr.h, "Next", false, pinfo.can_go_next, hover_in(w, nr.x, nr.y, nr.w, nr.h))
+            ()
+        }
+    }
+}
+
+priv fn draw_timer(p: Painter, w: WidgetsState, _d: SystemData, theme: Theme, ox: f64, oy: f64) needs { UiC } {
+    let mode = if w.on_break { "Break" } else { "Focus" }
+    draw_center_text(p, theme, oy + CONTENT_Y, mode, theme.font_size, theme.text, false)
+    draw_center_text(p, theme, oy + 97.0, widgets.countdown(w), 32.0, theme.bright, false)
+    let r1 = Rect { x: 45.0, y: 149.0, w: 70.0, h: BTN_H }
+    let r2 = Rect { x: 123.0, y: 149.0, w: 70.0, h: BTN_H }
+    let r3 = Rect { x: 201.0, y: 149.0, w: 104.0, h: BTN_H }
+    draw_button(p, theme, ox + r1.x, oy + r1.y, r1.w, r1.h, if widgets.timer_running(w) { "Pause" } else { "Start" }, true, true, hover_in(w, r1.x, r1.y, r1.w, r1.h))
+    draw_button(p, theme, ox + r2.x, oy + r2.y, r2.w, r2.h, "Reset", false, true, hover_in(w, r2.x, r2.y, r2.w, r2.h))
+    let toggle_label = if w.on_break { "Focus · 25m" } else { "Break · 5m" }
+    draw_button(p, theme, ox + r3.x, oy + r3.y, r3.w, r3.h, toggle_label, false, true, hover_in(w, r3.x, r3.y, r3.w, r3.h))
+}
+
+priv fn draw_microphone(p: Painter, w: WidgetsState, d: SystemData, theme: Theme, ox: f64, oy: f64) needs { UiC } {
+    let lines = microphone_desc_lines(w)
+    let y = CONTENT_Y
+    for line in lines {
+        ui.text_elide(p, theme, ox + CONTENT_X, oy + y, CONTENT_W, line, theme.font_size, theme.text, false, false)
+        y += LINE_H
+    }
+    y += 12.0
+    let state = widgets.summary(w, d, "Microphone")
+    ui.text(p, theme, ox + CONTENT_X, oy + y, state, theme.font_size, theme.text, false, false)
+    if w.mic_available {
+        let br = microphone_button_rect(w)
+        let label = if w.mic_muted { "Unmute" } else { "Mute" }
+        draw_button(p, theme, ox + br.x, oy + br.y, br.w, br.h, label, false, true, hover_in(w, br.x, br.y, br.w, br.h))
+    }
+}
+
+priv fn draw_clipboard(p: Painter, w: WidgetsState, _d: SystemData, theme: Theme, ox: f64, oy: f64) needs { UiC } {
+    let sr = clipboard_search_rect()
+    ui.rect(p, ox + sr.x, oy + sr.y, sr.w, sr.h, theme.hover)
+    ui.border(p, ox + sr.x, oy + sr.y, sr.w, sr.h, theme.border, 1.0)
+    if w.clip_search.is_empty() {
+        ui.text(p, theme, ox + sr.x + 8.0, oy + sr.y + 8.0, "Search clipboard", theme.font_size, theme.secondary, false, false)
+    } else {
+        ui.text_elide(p, theme, ox + sr.x + 8.0, oy + sr.y + 8.0, sr.w - 16.0, w.clip_search, theme.font_size, theme.bright, false, false)
+    }
+    let list = clipboard_list_rect(w)
+    let items = filtered_clips(w)
+    let max_scroll = max_clip_scroll(w)
+    let scroll = if w.clip_scroll > max_scroll { max_scroll } else { w.clip_scroll }
+    let visible = std.num.min<u64>(items.len().saturating_sub(scroll), 7u64)
+    ui.clip(p, ox + list.x, oy + list.y, list.w, list.h)
+    for row in 0..visible {
+        let idx = scroll + row
+        if idx < items.len() {
+            let item = items[idx]
+            let ry = oy + list.y + row.to_f64() * ENTRY_H
+            let local_y = list.y + row.to_f64() * ENTRY_H
+            let hover = hover_in(w, list.x, local_y, list.w, ENTRY_H)
+            if hover {
+                ui.rect(p, ox + list.x, ry, list.w, ENTRY_H, theme.hover)
+            }
+            ui.text_elide(p, theme, ox + list.x + 8.0, ry + 8.0, list.w - 16.0, collapse_ws(item), theme.font_size, theme.text, false, false)
+        }
+    }
+    ui.unclip(p)
+    if max_scroll > 0u64 && list.h > 0.0 {
+        let track_x = ox + list.x + list.w - 4.0
+        let thumb_h = std.f64.max(16.0, list.h * 7.0 / items.len().to_f64())
+        let range = list.h - thumb_h
+        let frac = if max_scroll > 0u64 { scroll.to_f64() / max_scroll.to_f64() } else { 0.0 }
+        ui.rect(p, track_x, oy + list.y, 3.0, list.h, theme.hover)
+        ui.rect(p, track_x, oy + list.y + range * frac, 3.0, thumb_h, theme.secondary)
+    }
+    if clipboard_empty_visible(w) {
+        let msg = if w.watcher_failed {
+            "Clipboard watcher unavailable"
+        } else if !w.clip_search.is_empty() {
+            "No matches"
+        } else {
+            "No saved text"
+        }
+        ui.text(p, theme, ox + CONTENT_X, oy + clipboard_empty_y(w), msg, theme.font_size, theme.text, false, false)
+    }
+    let pr = clipboard_pause_rect(w)
+    let cr = clipboard_clear_rect(w)
+    let pause_label = if w.capture { "Pause history" } else { "Resume history" }
+    draw_button(p, theme, ox + pr.x, oy + pr.y, pr.w, pr.h, pause_label, false, true, hover_in(w, pr.x, pr.y, pr.w, pr.h))
+    draw_button(p, theme, ox + cr.x, oy + cr.y, cr.w, cr.h, "Clear history", false, true, hover_in(w, cr.x, cr.y, cr.w, cr.h))
+}
+
+priv fn draw_notifications(p: Painter, w: WidgetsState, _d: SystemData, theme: Theme, ox: f64, oy: f64) needs { UiC } {
+    let er = notif_entry_rect()
+    let dnd = if w.notifications_dnd is .Some(v) { if v { "On" } else { "Off" } } else { "—" }
+    draw_entry(p, theme, ox + er.x, oy + er.y, er.w, "Do not disturb", dnd, hover_in(w, er.x, er.y, er.w, er.h))
+    if notif_empty_visible(w) {
+        let msg = if w.notifications_failed { "Dunst history unavailable" } else { "No recent notifications" }
+        ui.text(p, theme, ox + CONTENT_X, oy + 109.0, msg, theme.font_size, theme.secondary, false, false)
+    }
+    let list_y = notif_list_y(w)
+    let list_h = notif_list_height(w)
+    let content_h = notif_content_height(w)
+    let max_scroll = if content_h > list_h { content_h - list_h } else { 0.0 }
+    let scroll = if w.notif_scroll > max_scroll { max_scroll } else if w.notif_scroll < 0.0 { 0.0 } else { w.notif_scroll }
+    if list_h > 0.0 {
+        ui.clip(p, ox + CONTENT_X, oy + list_y, CONTENT_W, list_h)
+        let item_y = list_y
+        for i in 0..w.notifications.len() {
+            if w.notifications.get_view(i) is .Some(view_item) {
+                let item = view_item.to_owned()
+                let ih = notif_item_height(item)
+                let draw_y = item_y - scroll
+                if draw_y + ih >= list_y && draw_y <= list_y + list_h {
+                    let app = notif_appname(item)
+                    ui.text_elide(p, theme, ox + CONTENT_X, oy + draw_y, CONTENT_W - 10.0, app, theme.font_size, theme.secondary, false, false)
+                    let line_y = draw_y + LINE_H + 3.0
+                    for line in notif_summary_lines(item) {
+                        ui.text_elide(p, theme, ox + CONTENT_X, oy + line_y, CONTENT_W - 10.0, line, theme.font_size, theme.bright, false, false)
+                        line_y += LINE_H
+                    }
+                    let body_lines = notif_body_lines(item)
+                    if body_lines.len() > 0u64 {
+                        line_y += 3.0
+                        for line in body_lines {
+                            ui.text_elide(p, theme, ox + CONTENT_X, oy + line_y, CONTENT_W - 10.0, line, theme.font_size, theme.text, false, false)
+                            line_y += LINE_H
+                        }
+                    }
+                }
+                item_y += ih + 12.0
+            }
+        }
+        ui.unclip(p)
+        if max_scroll > 0.0 {
+            let track_x = ox + CONTENT_X + CONTENT_W - 4.0
+            let thumb_h = std.f64.max(16.0, list_h * list_h / content_h)
+            let range = list_h - thumb_h
+            let frac = if max_scroll > 0.0 { scroll / max_scroll } else { 0.0 }
+            ui.rect(p, track_x, oy + list_y, 3.0, list_h, theme.hover)
+            ui.rect(p, track_x, oy + list_y + range * frac, 3.0, thumb_h, theme.secondary)
+        }
+    }
+}
+
+pub fn widgets.draw_popup(p: Painter, w: WidgetsState, d: SystemData, theme: Theme, page: str, rect: Rect) needs { UiC } {
+    let ox = rect.x
+    let oy = rect.y
+    ui.rect(p, ox, oy, rect.w, rect.h, theme.popup)
+    ui.border(p, ox, oy, rect.w, rect.h, theme.border, 1.0)
+    draw_header(p, w, theme, page, ox, oy)
+    match page {
+        "Hardware" => draw_hardware(p, w, d, theme, ox, oy),
+        "Network" => draw_network(p, w, d, theme, ox, oy),
+        "Media" => draw_media(p, w, d, theme, ox, oy),
+        "Focus timer" => draw_timer(p, w, d, theme, ox, oy),
+        "Microphone" => draw_microphone(p, w, d, theme, ox, oy),
+        "Clipboard" => draw_clipboard(p, w, d, theme, ox, oy),
+        "Notifications" => draw_notifications(p, w, d, theme, ox, oy),
+        _ => draw_menu(p, w, d, theme, ox, oy),
+    }
+}
+
+// ---------- events ----------
+
+priv fn open_page(mut w: WidgetsState, name: str) {
+    w.popup_page = name.clone()
+    w.last_page = name.clone()
+    w.clip_search = ""
+    w.clip_scroll = 0u64
+    w.clip_search_focused = true
+    w.notif_scroll = 0.0
+    w.media_dragging = false
+    w.menu_index = 0i64
+    w.hover_valid = false
+    if name == "Notifications" {
+        w.notif_refresh_due = true
+    }
+}
+
+priv fn seek_from_ev(mut w: WidgetsState, ev: Event) {
+    let sr = media_slider_rect()
+    let len = player_length_ms(w)
+    if len == 0u64 {
+        return
+    }
+    let ratio = clamp01((ev.x - sr.x) / sr.w)
+    let pos = (ratio * len.to_f64()).to_u64()
+    set_player_position(mut w, pos)
+}
+
+priv fn seek_seconds_text(pos_ms: u64) -> str {
+    let whole = pos_ms / 1000u64
+    let millis = pos_ms % 1000u64
+    if millis < 10u64 {
+        "${whole}.00${millis}"
+    } else if millis < 100u64 {
+        "${whole}.0${millis}"
+    } else {
+        "${whole}.${millis}"
+    }
+}
+
+priv fn clean_search_text(text: str) -> str {
+    let out = text.clone()
+    let cleaned = std.text.replace(out, "\n", " ")
+    let cleaned2 = std.text.replace(cleaned, "\r", " ")
+    std.text.replace(cleaned2, "\t", " ")
+}
+
+priv fn append_search(mut w: WidgetsState, text: str) {
+    let clean = clean_search_text(text)
+    w.clip_search.push(clean)
+    if w.clip_search.len() > MAX_SEARCH_BYTES {
+        let cut = w.clip_search.floor_char_boundary(MAX_SEARCH_BYTES)
+        w.clip_search = w.clip_search[0..cut].clone()
+    }
+    if w.clip_scroll > max_clip_scroll(w) {
+        w.clip_scroll = max_clip_scroll(w)
+    }
+}
+
+priv fn backspace_search(mut w: WidgetsState) {
+    if w.clip_search.is_empty() {
+        return
+    }
+    let cut = w.clip_search.floor_char_boundary(w.clip_search.len() - 1u64)
+    w.clip_search = w.clip_search[0..cut].clone()
+    if w.clip_scroll > max_clip_scroll(w) {
+        w.clip_scroll = max_clip_scroll(w)
+    }
+}
+
+priv fn copy_first_clip(mut w: WidgetsState, mut acts: Actions) -> bool {
+    let items = filtered_clips(w)
+    if items.len() > 0u64 {
+        let text = items[0]
+        actions.copy(mut acts, text)
+        open_page(mut w, "")
+        return true
+    }
+    false
+}
+
+priv fn scroll_rows(delta: f64) -> u64 {
+    let mag = std.f64.abs(delta)
+    let steps = if mag < 1.0 { 1u64 } else { std.f64.floor(mag).to_u64() }
+    steps
+}
+
+pub fn widgets.popup_event(mut w: WidgetsState, d: SystemData, page: str, ev: Event, _rect: Rect, mut acts: Actions) -> bool {
+    match ev.kind {
+        .Leave => {
+            w.hover_valid = false
+            w.media_dragging = false
+            return false
+        }
+        .Move => {
+            w.hover_x = ev.x
+            w.hover_y = ev.y
+            w.hover_valid = true
+            if page == "Media" && w.media_dragging {
+                seek_from_ev(mut w, ev)
+            }
+            return false
+        }
+        .Scroll => {
+            if page == "Clipboard" {
+                let list = clipboard_list_rect(w)
+                if hit_rect(ev, list.x, list.y, list.w, list.h) {
+                    let step = scroll_rows(ev.delta)
+                    let target = w.clip_scroll
+                    if ev.delta > 0.0 {
+                        if target > step { target -= step } else { target = 0u64 }
+                    } else if ev.delta < 0.0 {
+                        target += step
+                    }
+                    let max_s = max_clip_scroll(w)
+                    if target > max_s { target = max_s }
+                    w.clip_scroll = target
+                }
+            } else if page == "Notifications" {
+                let list_y = notif_list_y(w)
+                let list_h = notif_list_height(w)
+                if hit_rect(ev, CONTENT_X, list_y, CONTENT_W, list_h) {
+                    let step = scroll_rows(ev.delta).to_f64() * 36.0
+                    let content_h = notif_content_height(w)
+                    let max_s = if content_h > list_h { content_h - list_h } else { 0.0 }
+                    if ev.delta > 0.0 {
+                        w.notif_scroll -= step
+                    } else if ev.delta < 0.0 {
+                        w.notif_scroll += step
+                    }
+                    if w.notif_scroll < 0.0 {
+                        w.notif_scroll = 0.0
+                    }
+                    if w.notif_scroll > max_s {
+                        w.notif_scroll = max_s
+                    }
+                }
+            }
+            return false
+        }
+        .Key => {
+            if ev.key == KEY_ESCAPE {
+                open_page(mut w, "")
+                return true
+            }
+            if page.is_empty() {
+                clamp_menu_index(mut w)
+                let count = w.menu_pages.len().to_i64()
+                if ev.key == KEY_DOWN {
+                    if count > 0i64 && w.menu_index < count - 1i64 { w.menu_index += 1i64 }
+                    return false
+                }
+                if ev.key == KEY_UP {
+                    if w.menu_index > 0i64 { w.menu_index -= 1i64 }
+                    return false
+                }
+                if ev.key == KEY_RETURN {
+                    if count > 0i64 {
+                        let idx = std.num.clamp<i64>(w.menu_index, 0i64, count - 1i64).to_u64()
+                        open_page(mut w, w.menu_pages[idx])
+                    }
+                    return false
+                }
+            }
+            if page == "Clipboard" {
+                if ev.key == KEY_RETURN {
+                    return copy_first_clip(mut w, mut acts)
+                }
+                if ev.key == KEY_BACKSPACE {
+                    backspace_search(mut w)
+                    return false
+                }
+                if ev.key == KEY_DOWN {
+                    let max_s = max_clip_scroll(w)
+                    if w.clip_scroll < max_s { w.clip_scroll += 1u64 }
+                    return false
+                }
+                if ev.key == KEY_UP {
+                    if w.clip_scroll > 0u64 { w.clip_scroll -= 1u64 }
+                    return false
+                }
+            }
+            if page == "Media" && w.player.is_some() {
+                // Space/Enter do not map to a guaranteed key here; leave media actions to buttons.
+            }
+            return false
+        }
+        .Text => {
+            if page == "Clipboard" && w.clip_search_focused {
+                append_search(mut w, ev.text)
+            }
+            return false
+        }
+        .Press => {
+            w.hover_x = ev.x
+            w.hover_y = ev.y
+            w.hover_valid = true
+            if ev.button != 1u32 && ev.button != 0u32 {
+                return false
+            }
+            let br = back_rect()
+            if !page.is_empty() && hit_rect(ev, br.x, br.y, br.w, br.h) {
+                open_page(mut w, "")
+                return false
+            }
+            let cr = close_rect()
+            if hit_rect(ev, cr.x, cr.y, cr.w, cr.h) {
+                open_page(mut w, "")
+                return true
+            }
+            if page.is_empty() {
+                for i in 0..w.menu_pages.len() {
+                    let row = menu_rect(i)
+                    if hit_rect(ev, row.x, row.y, row.w, row.h) {
+                        open_page(mut w, w.menu_pages[i])
+                        return false
+                    }
+                }
+                return false
+            }
+            if page == "Network" {
+                let btn = network_button_rect(d)
+                if hit_rect(ev, btn.x, btn.y, btn.w, btn.h) {
+                    actions.exec(mut acts, "nm-connection-editor", Vec.new<str>())
+                    open_page(mut w, "")
+                    return true
+                }
+            } else if page == "Media" {
+                match w.player {
+                    .Some(pinfo) => {
+                        if pinfo.length_ms > 0u64 && pinfo.can_seek {
+                            let sr = media_slider_rect()
+                            if hit_rect(ev, sr.x, sr.y, sr.w, sr.h) {
+                                w.media_dragging = true
+                                seek_from_ev(mut w, ev)
+                                return false
+                            }
+                        }
+                        let cy = media_controls_y(w)
+                        let pr = media_prev_rect_at(cy)
+                        if pinfo.can_go_previous && hit_rect(ev, pr.x, pr.y, pr.w, pr.h) {
+                            actions.exec(mut acts, "playerctl", widgets.player_action_args(pinfo.instance, "previous"))
+                            return false
+                        }
+                        let mr = media_play_rect_at(cy)
+                        if pinfo.can_toggle_playing && hit_rect(ev, mr.x, mr.y, mr.w, mr.h) {
+                            actions.exec(mut acts, "playerctl", widgets.player_action_args(pinfo.instance, "play-pause"))
+                            let old = std.mem.take(mut w.player)
+                            match move old {
+                                .Some(p) => {
+                                    let next_playing = !p.is_playing
+                                    let toggle = toggle_enabled(next_playing, p.can_play, p.can_pause)
+                                    w.player = .Some(PlayerInfo { is_playing: next_playing, can_toggle_playing: toggle, ..p })
+                                }
+                                .None => {}
+                            }
+                            hold_media_until(mut w, w.last_now_ms, MEDIA_TOGGLE_HOLD_MS)
+                            return false
+                        }
+                        let nr = media_next_rect_at(cy)
+                        if pinfo.can_go_next && hit_rect(ev, nr.x, nr.y, nr.w, nr.h) {
+                            actions.exec(mut acts, "playerctl", widgets.player_action_args(pinfo.instance, "next"))
+                            return false
+                        }
+                    }
+                    .None => {}
+                }
+            } else if page == "Focus timer" {
+                let r1 = Rect { x: 45.0, y: 149.0, w: 70.0, h: BTN_H }
+                let r2 = Rect { x: 123.0, y: 149.0, w: 70.0, h: BTN_H }
+                let r3 = Rect { x: 201.0, y: 149.0, w: 104.0, h: BTN_H }
+                if hit_rect(ev, r1.x, r1.y, r1.w, r1.h) {
+                    widgets.toggle_timer(mut w, w.last_now_ms)
+                    return false
+                }
+                if hit_rect(ev, r2.x, r2.y, r2.w, r2.h) {
+                    widgets.reset_timer(mut w, w.on_break)
+                    return false
+                }
+                if hit_rect(ev, r3.x, r3.y, r3.w, r3.h) {
+                    widgets.reset_timer(mut w, !w.on_break)
+                    return false
+                }
+            } else if page == "Microphone" {
+                if w.mic_available {
+                    let br = microphone_button_rect(w)
+                    if hit_rect(ev, br.x, br.y, br.w, br.h) {
+                        w.mic_muted = !w.mic_muted
+                        let hold_until = w.last_now_ms + MIC_MUTE_HOLD_MS
+                        if hold_until > w.mic_hold_until_ms {
+                            w.mic_hold_until_ms = hold_until
+                        }
+                        let args = Vec.new<str>()
+                        args.push("set-source-mute")
+                        args.push("@DEFAULT_SOURCE@")
+                        args.push("toggle")
+                        actions.exec(mut acts, "pactl", move args)
+                        return false
+                    }
+                }
+            } else if page == "Clipboard" {
+                let sr = clipboard_search_rect()
+                if hit_rect(ev, sr.x, sr.y, sr.w, sr.h) {
+                    w.clip_search_focused = true
+                    return false
+                }
+                let list = clipboard_list_rect(w)
+                if hit_rect(ev, list.x, list.y, list.w, list.h) {
+                    let max_s = max_clip_scroll(w)
+                    let scroll = if w.clip_scroll > max_s { max_s } else { w.clip_scroll }
+                    let row = ((ev.y - list.y) / ENTRY_H).to_u64()
+                    let idx = scroll + row
+                    let items = filtered_clips(w)
+                    if idx < items.len() {
+                        let text = items[idx]
+                        actions.copy(mut acts, text)
+                        open_page(mut w, "")
+                        return true
+                    }
+                    return false
+                }
+                let pr = clipboard_pause_rect(w)
+                if hit_rect(ev, pr.x, pr.y, pr.w, pr.h) {
+                    w.clip_search_focused = false
+                    widgets.toggle_capture(mut w)
+                    return false
+                }
+                let cr = clipboard_clear_rect(w)
+                if hit_rect(ev, cr.x, cr.y, cr.w, cr.h) {
+                    w.clip_search_focused = false
+                    widgets.clear_clips(mut w)
+                    return false
+                }
+                w.clip_search_focused = false
+            } else if page == "Notifications" {
+                let er = notif_entry_rect()
+                if hit_rect(ev, er.x, er.y, er.w, er.h) {
+                    let args = Vec.new<str>()
+                    args.push("set-paused")
+                    args.push("toggle")
+                    actions.exec(mut acts, "dunstctl", move args)
+                    match w.notifications_dnd {
+                        .Some(v) => w.notifications_dnd = .Some(!v)
+                        .None => w.notifications_dnd = .None
+                    }
+                    w.notif_refresh_due = false
+                    w.notif_next_ms = w.last_now_ms + 400i64
+                    return false
+                }
+            }
+            return false
+        }
+        .Release => {
+            w.hover_x = ev.x
+            w.hover_y = ev.y
+            w.hover_valid = true
+            if page == "Media" && w.media_dragging {
+                w.media_dragging = false
+                let can_seek = match w.player {
+                    .Some(p) => p.length_ms > 0u64 && p.can_seek,
+                    .None => false,
+                }
+                if can_seek {
+                    seek_from_ev(mut w, ev)
+                    hold_media_until(mut w, w.last_now_ms, MEDIA_SEEK_HOLD_MS)
+                    let target = w.player_instance.clone()
+                    let pos = player_position_ms(w)
+                    actions.exec(mut acts, "playerctl", player_seek_args(target, pos))
+                }
+            }
+            return false
+        }
+    }
+}
+
+// ---------- tick / processes ----------
+
+priv fn player_sig(w: WidgetsState) -> str {
+    let s = std.text.with_capacity(128u64)
+    match w.player {
+        .None => s.push("none"),
+        .Some(p) => {
+            s.push(w.player_name)
+            s.push("|")
+            s.push(w.player_instance)
+            s.push("|")
+            s.push(p.identity)
+            s.push("|")
+            s.push(p.track_title)
+            s.push("|")
+            s.push(p.track_artist)
+            s.push("|")
+            s.push(if p.is_playing { "1" } else { "0" })
+            s.push(if p.can_seek { "1" } else { "0" })
+            s.push(if p.can_go_previous { "1" } else { "0" })
+            s.push(if p.can_go_next { "1" } else { "0" })
+            s.push(if p.can_play { "1" } else { "0" })
+            s.push(if p.can_pause { "1" } else { "0" })
+            s.push(if p.can_toggle_playing { "1" } else { "0" })
+            std.text.push_u64(mut s, p.length_ms)
+            if w.popup_page == "Media" {
+                s.push("|")
+                std.text.push_u64(mut s, p.position_ms / 1000u64)
+            }
+        }
+    }
+    s
+}
+
+priv fn timer_notify_body(on_break: bool) -> str {
+    if on_break {
+        "Break over. Ready to focus?"
+    } else {
+        "Session complete. Take a five-minute break."
+    }
+}
+
+priv fn timer_notify_argv(on_break: bool) -> Vec<str> {
+    let argv = Vec.new<str>()
+    argv.push("notify-send")
+    argv.push("Focus timer")
+    argv.push(timer_notify_body(on_break))
+    argv
+}
+
+priv fn spawn_notify_detached(argv: Vec<str>) needs { std.sys.Process } {
+    if argv.len() == 0u64 { return }
+    let cmd = std.sys.argv_command(argv)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: true,
+    }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { std.sys.IoError { .. } => return }
+    match child.detach() {
+        .Ok(_) => {},
+        .Err(e) => {
+            let std.sys.IoDetachError { child, .. } = move e
+            child.abort()
+        },
+    }
+}
+
+priv fn notify_timer_done(w: WidgetsState) needs { std.sys.Process } {
+    spawn_notify_detached(timer_notify_argv(w.on_break))
+}
+
+priv fn tick_timer(mut w: WidgetsState, now_ms: i64) needs { std.sys.Process } {
+    if w.deadline_ms <= 0i64 {
+        return
+    }
+    let old_remaining = w.remaining
+    let old_deadline = w.deadline_ms
+    let old_break = w.on_break
+    let diff = w.deadline_ms - now_ms
+    if diff <= 0i64 {
+        w.remaining = 0i64
+        notify_timer_done(w)
+        let next_break = !w.on_break
+        widgets.reset_timer(mut w, next_break)
+    } else {
+        w.remaining = (diff + 999i64) / 1000i64
+    }
+    if old_remaining != w.remaining || old_deadline != w.deadline_ms || old_break != w.on_break {
+        w.changed = true
+    }
+}
+
+priv fn tick_clipboard(mut w: WidgetsState) needs { std.sys.Process } {
+    if !w.capture {
+        clip_stop(mut w)
+        w.clip_discard = false
+        return
+    }
+    if w.clip_discard {
+        w.clip_pending = ""
+        if w.clip_child != 0u64 {
+            let discarded = clip_read(w)
+            if discarded.exited || discarded.failed {
+                clip_stop(mut w)
+                w.watcher_failed = true
+                w.changed = true
+            } else if discarded.data.len() < CLIP_READ_BUDGET {
+                w.clip_discard = false
+            }
+        } else {
+            w.clip_discard = false
+        }
+        return
+    }
+    if w.clip_child == 0u64 && !w.watcher_failed {
+        clip_spawn(mut w)
+    }
+    if w.clip_child != 0u64 {
+        let got = clip_read(w)
+        if got.data.len() > 0u64 {
+            let chunk = std.text.from_utf8_lossy(got.data.view_of())
+            if !clip_ingest(mut w, chunk) {
+                clip_stop(mut w)
+                w.watcher_failed = true
+                w.changed = true
+                return
+            }
+        }
+        if got.exited || got.failed {
+            clip_stop(mut w)
+            w.watcher_failed = true
+            w.changed = true
+        }
+    }
+}
+
+priv fn tick_media(mut w: WidgetsState, now_ms: i64, dt: i64) needs { std.sys.Process } {
+    let before = player_sig(w)
+    advance_player_clock(mut w, dt)
+    let holding = w.media_hold_until_ms > 0i64 && now_ms < w.media_hold_until_ms
+    if w.media_hold_until_ms > 0i64 && now_ms >= w.media_hold_until_ms {
+        w.media_hold_until_ms = 0i64
+    }
+    if !w.media_dragging {
+        if !holding && (w.media_next_ms == 0i64 || now_ms >= w.media_next_ms) {
+            refresh_media(mut w, now_ms)
+        }
+        if w.player.is_some() && !holding && (w.media_caps_next_ms == 0i64 || now_ms >= w.media_caps_next_ms) {
+            refresh_player_caps(mut w, now_ms)
+        }
+    }
+    if player_sig(w) != before {
+        w.changed = true
+    }
+}
+
+priv fn tick_notifications(mut w: WidgetsState, now_ms: i64) needs { std.sys.Process } {
+    if w.popup_page != "Notifications" {
+        return
+    }
+    if w.notif_refresh_due || w.notif_next_ms == 0i64 || now_ms >= w.notif_next_ms {
+        w.notif_refresh_due = false
+        refresh_notifications(mut w)
+        w.notif_next_ms = now_ms + 5000i64
+    }
+}
+
+pub fn widgets.tick(mut w: WidgetsState, now_ms: i64) needs { std.sys.Process } {
+    let old_tick = w.last_tick_ms
+    let dt = if old_tick > 0i64 && now_ms >= old_tick { now_ms - old_tick } else { 0i64 }
+    w.last_now_ms = now_ms
+    if w.popup_page != w.last_page {
+        w.last_page = w.popup_page.clone()
+        w.clip_search = ""
+        w.clip_scroll = 0u64
+        w.clip_search_focused = true
+        w.notif_scroll = 0.0
+        w.media_dragging = false
+        w.menu_index = 0i64
+        w.hover_valid = false
+        if w.popup_page == "Notifications" {
+            w.notif_refresh_due = true
+        } else {
+            w.notif_refresh_due = false
+        }
+    }
+    if w.mic_hold_until_ms > 0i64 && now_ms >= w.mic_hold_until_ms {
+        w.mic_hold_until_ms = 0i64
+    }
+    tick_timer(mut w, now_ms)
+    tick_clipboard(mut w)
+    tick_media(mut w, now_ms, dt)
+    tick_notifications(mut w, now_ms)
+    w.last_tick_ms = now_ms
+}
